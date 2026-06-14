@@ -31,6 +31,7 @@ structure intact, then run:
 - `Start ScreenFX Cinema X.cmd`: experimental spatial cinema mode
 - `Start ScreenFX Cinema X2.cmd`: deep-room immersion with true dynamic range
 - `Start ScreenFX Cinema X3.cmd`: tracked objects and staged room reflections
+- `Start ScreenFX Cinema X4.cmd`: temporal buildup, climax, and afterglow
 - `Stop ScreenFX.cmd`: stop ScreenFX and restart Alienware Command Center FX
 
 ScreenFX temporarily stops `AlienFXSubAgent.exe` while running because AWCC and
@@ -69,6 +70,7 @@ screenfx.exe --fps 20 --lighting-fps 20 --brightness 1.20 --saturation 2.00 --sm
 - `--cinema-x`: enable experimental front/center/surround/height lighting
 - `--cinema-x2`: add screen-to-keyboard projection, fly-bys, and true blacks
 - `--cinema-x3`: add spectral event classification and coherent object motion
+- `--cinema-x4`: add scene-scale pacing and temporal direction
 - `--preview`: analyze and print colors without touching keyboard lighting
 
 ## Architecture

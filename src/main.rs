@@ -132,6 +132,7 @@ struct Config {
     cinema_x: bool,
     cinema_x2: bool,
     cinema_x3: bool,
+    cinema_x4: bool,
 }
 const GRID_X: usize = 10;
 const GRID_Y: usize = 6;
@@ -349,6 +350,15 @@ struct CinematicState {
     tracked_vx: f32,
     tracked_vy: f32,
     reflection_energy: f32,
+    narrative_energy: f32,
+    narrative_velocity: f32,
+    anticipation: f32,
+    climax: f32,
+    climax_phase: f32,
+    climax_cooldown: u8,
+    afterglow: f32,
+    afterglow_color: [f32; 3],
+    pacing_phase: f32,
     trails: [SoundTrail; TRAILS],
     trail_cursor: usize,
 }
@@ -425,6 +435,15 @@ impl CinematicState {
             tracked_vx: 0.0,
             tracked_vy: 0.0,
             reflection_energy: 0.0,
+            narrative_energy: 0.0,
+            narrative_velocity: 0.0,
+            anticipation: 0.0,
+            climax: 0.0,
+            climax_phase: 1.0,
+            climax_cooldown: 0,
+            afterglow: 0.0,
+            afterglow_color: [0.15, 0.35, 0.85],
+            pacing_phase: 0.0,
             trails: [SoundTrail {
                 x: 0.5,
                 y: 1.0,
@@ -444,6 +463,7 @@ impl CinematicState {
         cinema_x: bool,
         cinema_x2: bool,
         cinema_x3: bool,
+        cinema_x4: bool,
     ) {
         self.show_frame = self.show_frame.saturating_add(1);
         let target_gain = (0.62 / audio[0].max(0.025)).clamp(1.0, 8.0);
@@ -1045,6 +1065,9 @@ impl CinematicState {
         if cinema_x3 {
             self.cinema_x3_object_master(grid, audio);
         }
+        if cinema_x4 {
+            self.cinema_x4_temporal_director(grid, audio);
+        }
     }
 
     fn cinema_x_spatial_master(&mut self, grid: &mut [[f32; 3]; CELLS], audio: [f32; 13]) {
@@ -1439,6 +1462,117 @@ impl CinematicState {
             }
         }
     }
+
+    fn cinema_x4_temporal_director(&mut self, grid: &mut [[f32; 3]; CELLS], audio: [f32; 13]) {
+        let bass = ((audio[3] + audio[4] + audio[5]) / 3.0).powf(1.05);
+        let treble = ((audio[8] + audio[9] + audio[10]) / 3.0).powf(1.08);
+        let energy_target = (audio[0] * 0.30
+            + bass * 0.19
+            + treble * 0.10
+            + self.spectral_flux * 0.18
+            + (self.motion * 5.0).clamp(0.0, 1.0) * 0.13
+            + self.action_mix * 0.10)
+            .clamp(0.0, 1.0);
+        let velocity = energy_target - self.narrative_energy;
+        self.narrative_velocity = self.narrative_velocity * 0.86 + velocity * 0.14;
+        self.narrative_energy = self.narrative_energy * 0.965 + energy_target * 0.035;
+
+        let anticipation_target = ((self.narrative_velocity.max(0.0) * 8.0
+            + self.room_tension * 0.28
+            + self.beat_confidence * bass * 0.24)
+            * (1.0 - self.master_impact * 0.78))
+            .clamp(0.0, 0.82);
+        if anticipation_target > self.anticipation {
+            self.anticipation = self.anticipation * 0.72 + anticipation_target * 0.28;
+        } else {
+            self.anticipation = self.anticipation * 0.94 + anticipation_target * 0.06;
+        }
+
+        if self.climax_cooldown > 0 {
+            self.climax_cooldown -= 1;
+        }
+        let climax_trigger =
+            (self.master_impact * 0.76 + self.scene_flash * 0.72 + self.event_energy * 0.34)
+                .clamp(0.0, 1.0);
+        if self.climax_cooldown == 0
+            && climax_trigger > 0.36
+            && (self.anticipation > 0.09 || self.scene_flash > 0.20)
+        {
+            self.climax = climax_trigger;
+            self.climax_phase = 0.0;
+            self.climax_cooldown = 24;
+            self.afterglow = climax_trigger;
+            for channel in 0..3 {
+                self.afterglow_color[channel] =
+                    self.palette_primary[channel] * 0.62 + self.palette_accent[channel] * 0.38;
+            }
+            self.anticipation *= 0.18;
+        }
+        self.climax_phase = (self.climax_phase + 0.026 + self.climax * 0.018).min(1.0);
+        self.climax *= 0.955;
+        self.afterglow *= 0.986;
+        self.pacing_phase = (self.pacing_phase + 0.004 + self.narrative_energy * 0.010) % 1.0;
+
+        let breath = (self.pacing_phase * std::f32::consts::TAU)
+            .sin()
+            .mul_add(0.5, 0.5);
+        let convergence_radius = (0.92 - self.anticipation * 0.72).clamp(0.18, 0.92);
+        let shock = (1.0 - self.climax_phase * 8.5).clamp(0.0, 1.0) * self.climax;
+        let expansion_radius = self.climax_phase * 1.15;
+        let expansion =
+            (1.0 - (self.climax_phase - 0.26).abs() * 3.3).clamp(0.0, 1.0) * self.climax;
+        let release =
+            (1.0 - (self.climax_phase - 0.68).abs() * 2.5).clamp(0.0, 1.0) * self.afterglow;
+        let quiet = (1.0 - self.narrative_energy * 1.8).clamp(0.0, 1.0);
+
+        for (cell, color) in grid.iter_mut().enumerate() {
+            let x = (cell % GRID_X) as f32 / (GRID_X - 1) as f32;
+            let y = (cell / GRID_X) as f32 / (GRID_Y - 1) as f32;
+            let tracked_distance =
+                ((x - self.tracked_x).powi(2) + (y - self.tracked_y).powi(2)).sqrt();
+            let center_distance = ((x - 0.5).powi(2) + (y - 0.55).powi(2)).sqrt();
+            let edge = ((x - 0.5).abs() * 2.0).powf(1.5);
+            let convergence = (1.0 - (tracked_distance - convergence_radius).abs() * 7.0)
+                .clamp(0.0, 1.0)
+                * self.anticipation;
+            let anticipation_focus =
+                (1.0 - tracked_distance * 3.2).clamp(0.0, 1.0) * self.anticipation;
+            let shock_focus = (1.0 - tracked_distance * 4.5).clamp(0.0, 1.0) * shock;
+            let expansion_shell = (1.0 - (tracked_distance - expansion_radius).abs() * 7.4)
+                .clamp(0.0, 1.0)
+                * expansion;
+            let afterglow_wave = (1.0
+                - (center_distance - (1.0 - self.climax_phase) * 0.78).abs() * 4.0)
+                .clamp(0.0, 1.0)
+                * release;
+            let room_breathe = (0.25 + edge * 0.75)
+                * (0.20 + y * 0.80)
+                * breath
+                * quiet
+                * self.ambience_mix
+                * 0.055;
+            let temporal_dim =
+                (1.0 - self.anticipation * (0.12 + edge * 0.24) - quiet * 0.08).clamp(0.58, 1.0);
+
+            for channel in 0..3 {
+                let clean_flash = if channel == 1 {
+                    0.72
+                } else if channel == 2 {
+                    0.82
+                } else {
+                    0.62
+                };
+                color[channel] = (color[channel] * temporal_dim
+                    + convergence * self.palette_accent[channel] * 0.30
+                    + anticipation_focus * self.palette_primary[channel] * 0.16
+                    + shock_focus * clean_flash * 0.82
+                    + expansion_shell * self.palette_accent[channel] * 0.58
+                    + afterglow_wave * self.afterglow_color[channel] * 0.46
+                    + room_breathe * self.palette_primary[channel])
+                    .clamp(0.0, 1.0);
+            }
+        }
+    }
 }
 
 fn usage() {
@@ -1456,6 +1590,7 @@ fn usage() {
            --cinema-x         Enable experimental spatial cinema master\n\
            --cinema-x2        Enable deep-room immersion and true dynamic range\n\
            --cinema-x3        Enable tracked objects and choreographed reflections\n\
+           --cinema-x4        Enable temporal buildup, climax, and release direction\n\
            --no-audio         Disable system-audio impact response\n\
            --preview          Capture and print colors without changing lighting\n\
            --help             Show this help"
@@ -1474,6 +1609,7 @@ fn parse_args() -> Result<Config, String> {
         cinema_x: false,
         cinema_x2: false,
         cinema_x3: false,
+        cinema_x4: false,
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1516,6 +1652,12 @@ fn parse_args() -> Result<Config, String> {
                 config.cinema_x = true;
                 config.cinema_x2 = true;
                 config.cinema_x3 = true;
+            }
+            "--cinema-x4" => {
+                config.cinema_x = true;
+                config.cinema_x2 = true;
+                config.cinema_x3 = true;
+                config.cinema_x4 = true;
             }
             "--no-audio" => config.audio = false,
             "--help" | "-h" => {
@@ -1678,7 +1820,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Some(DirectBridge::connect()?)
     };
-    if config.cinema_x3 {
+    if config.cinema_x4 {
+        println!("Cinema X4 temporal director: anticipation / climax / release / afterglow.");
+    } else if config.cinema_x3 {
         println!("Cinema X3 object master: tracking / spectral events / staged reflections.");
     } else if config.cinema_x2 {
         println!("Cinema X2 immersion master: projection / fly-bys / deep room / dynamic range.");
@@ -1722,6 +1866,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     config.cinema_x,
                     config.cinema_x2,
                     config.cinema_x3,
+                    config.cinema_x4,
                 );
                 let reactive_smoothing =
                     (config.smoothing - cinematic.impact * 0.22).clamp(0.08, 0.95);
