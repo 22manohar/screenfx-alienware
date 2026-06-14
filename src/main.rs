@@ -131,6 +131,7 @@ struct Config {
     audio: bool,
     cinema_x: bool,
     cinema_x2: bool,
+    cinema_x3: bool,
 }
 const GRID_X: usize = 10;
 const GRID_Y: usize = 6;
@@ -291,6 +292,8 @@ struct CinematicState {
     cut_cooldown: u8,
     motion_center: f32,
     motion_direction: f32,
+    motion_center_y: f32,
+    motion_direction_y: f32,
     audio_gain: f32,
     bass_pulse: f32,
     treble_pulse: f32,
@@ -335,6 +338,17 @@ struct CinematicState {
     flyby_direction: f32,
     impact_memory: f32,
     dynamic_scale: f32,
+    previous_bands: [f32; 8],
+    spectral_flux: f32,
+    event_phase: f32,
+    event_energy: f32,
+    event_kind: u8,
+    event_cooldown: u8,
+    tracked_x: f32,
+    tracked_y: f32,
+    tracked_vx: f32,
+    tracked_vy: f32,
+    reflection_energy: f32,
     trails: [SoundTrail; TRAILS],
     trail_cursor: usize,
 }
@@ -354,6 +368,8 @@ impl CinematicState {
             cut_cooldown: 0,
             motion_center: 0.5,
             motion_direction: 0.0,
+            motion_center_y: 0.5,
+            motion_direction_y: 0.0,
             audio_gain: 2.0,
             bass_pulse: 0.0,
             treble_pulse: 0.0,
@@ -398,6 +414,17 @@ impl CinematicState {
             flyby_direction: 1.0,
             impact_memory: 0.0,
             dynamic_scale: 1.0,
+            previous_bands: [0.0; 8],
+            spectral_flux: 0.0,
+            event_phase: 1.0,
+            event_energy: 0.0,
+            event_kind: 0,
+            event_cooldown: 0,
+            tracked_x: 0.5,
+            tracked_y: 0.5,
+            tracked_vx: 0.0,
+            tracked_vy: 0.0,
+            reflection_energy: 0.0,
             trails: [SoundTrail {
                 x: 0.5,
                 y: 1.0,
@@ -416,6 +443,7 @@ impl CinematicState {
         mut audio: [f32; 13],
         cinema_x: bool,
         cinema_x2: bool,
+        cinema_x3: bool,
     ) {
         self.show_frame = self.show_frame.saturating_add(1);
         let target_gain = (0.62 / audio[0].max(0.025)).clamp(1.0, 8.0);
@@ -426,6 +454,7 @@ impl CinematicState {
         let mut motion = 0.0;
         let mut luminance = 0.0;
         let mut motion_x = 0.0;
+        let mut motion_y = 0.0;
         let mut palette_sum = [0.0f32; 3];
         let mut palette_weight = 0.0f32;
         let mut accent_candidate = [0.0f32; 3];
@@ -440,6 +469,7 @@ impl CinematicState {
                 let delta = (grid[cell][channel] - self.raw_previous[cell][channel]).abs();
                 motion += delta;
                 motion_x += delta * (cell % GRID_X) as f32 / (GRID_X - 1) as f32;
+                motion_y += delta * (cell / GRID_X) as f32 / (GRID_Y - 1) as f32;
                 cell_delta += delta;
                 self.raw_previous[cell][channel] = grid[cell][channel];
             }
@@ -468,10 +498,15 @@ impl CinematicState {
         }
         motion /= (CELLS * 3) as f32;
         motion_x /= (motion * (CELLS * 3) as f32).max(0.001);
+        motion_y /= (motion * (CELLS * 3) as f32).max(0.001);
         let visual_transient = (strongest_delta * 0.65).clamp(0.0, 1.0);
         self.motion_center = self.motion_center * 0.72 + motion_x.clamp(0.0, 1.0) * 0.28;
         self.motion_direction =
             self.motion_direction * 0.70 + (self.motion_center - previous_motion_center) * 0.30;
+        let previous_motion_center_y = self.motion_center_y;
+        self.motion_center_y = self.motion_center_y * 0.72 + motion_y.clamp(0.0, 1.0) * 0.28;
+        self.motion_direction_y = self.motion_direction_y * 0.70
+            + (self.motion_center_y - previous_motion_center_y) * 0.30;
         luminance /= CELLS as f32;
         self.motion = self.motion * 0.80 + motion * 0.20;
         if palette_weight > 0.001 {
@@ -1007,6 +1042,9 @@ impl CinematicState {
         if cinema_x2 {
             self.cinema_x2_immersion_master(grid, audio);
         }
+        if cinema_x3 {
+            self.cinema_x3_object_master(grid, audio);
+        }
     }
 
     fn cinema_x_spatial_master(&mut self, grid: &mut [[f32; 3]; CELLS], audio: [f32; 13]) {
@@ -1275,6 +1313,132 @@ impl CinematicState {
             }
         }
     }
+
+    fn cinema_x3_object_master(&mut self, grid: &mut [[f32; 3]; CELLS], audio: [f32; 13]) {
+        let mut flux = [0.0f32; 8];
+        for band in 0..8 {
+            flux[band] = (audio[band + 3] - self.previous_bands[band]).max(0.0);
+            self.previous_bands[band] = self.previous_bands[band] * 0.38 + audio[band + 3] * 0.62;
+        }
+        let bass_flux = (flux[0] + flux[1] + flux[2]) / 3.0;
+        let mid_flux = (flux[3] + flux[4]) * 0.5;
+        let treble_flux = (flux[5] + flux[6] + flux[7]) / 3.0;
+        let total_flux = (bass_flux * 0.42 + mid_flux * 0.30 + treble_flux * 0.28).clamp(0.0, 1.0);
+        self.spectral_flux = self.spectral_flux * 0.74 + total_flux * 0.26;
+
+        let visual_event = (self.motion * 4.8 + self.scene_flash * 0.62).clamp(0.0, 1.0);
+        let trigger =
+            (total_flux * 2.8 + self.master_impact * 0.72 + visual_event * 0.36).clamp(0.0, 1.0);
+        if self.event_cooldown > 0 {
+            self.event_cooldown -= 1;
+        }
+        let real_transient =
+            total_flux > 0.035 || self.master_impact > 0.28 || self.scene_flash > 0.16;
+        if real_transient
+            && self.event_cooldown == 0
+            && trigger > 0.28
+            && (self.event_phase > 0.55 || trigger > self.event_energy * 1.42)
+        {
+            self.event_phase = 0.0;
+            self.event_energy = trigger;
+            self.event_kind = if bass_flux > mid_flux * 1.28 && bass_flux > treble_flux * 1.20 {
+                1
+            } else if treble_flux > bass_flux * 1.28 && treble_flux > mid_flux * 1.20 {
+                3
+            } else {
+                2
+            };
+            self.reflection_energy = trigger;
+            self.event_cooldown = 15;
+        }
+        self.event_phase = (self.event_phase + 0.020 + self.event_energy * 0.018).min(1.0);
+        self.event_energy *= 0.972;
+        self.reflection_energy *= 0.982;
+
+        // Fuse visual motion with stereo direction, then keep the object moving
+        // after a single frame so the lighting reads as a trajectory.
+        let stereo_x = (0.5 + self.spatial_pan * 0.48).clamp(0.0, 1.0);
+        let target_x = (self.motion_center * 0.62 + stereo_x * 0.38 + self.motion_direction * 1.6)
+            .clamp(0.0, 1.0);
+        let target_y = (self.motion_center_y * 0.72
+            + (0.52 - self.master_impact * 0.26) * 0.28
+            + self.motion_direction_y * 1.5)
+            .clamp(0.0, 1.0);
+        self.tracked_vx = self.tracked_vx * 0.78 + (target_x - self.tracked_x) * 0.22;
+        self.tracked_vy = self.tracked_vy * 0.78 + (target_y - self.tracked_y) * 0.22;
+        self.tracked_x = (self.tracked_x + self.tracked_vx).clamp(0.0, 1.0);
+        self.tracked_y = (self.tracked_y + self.tracked_vy).clamp(0.0, 1.0);
+
+        let phase = self.event_phase;
+        let ignition = (1.0 - phase * 9.0).clamp(0.0, 1.0) * self.event_energy;
+        let pressure = (1.0 - (phase - 0.30).abs() * 3.8).clamp(0.0, 1.0) * self.reflection_energy;
+        let rear_echo = (1.0 - (phase - 0.62).abs() * 4.2).clamp(0.0, 1.0) * self.reflection_energy;
+        let height_return =
+            (1.0 - (phase - 0.84).abs() * 7.0).clamp(0.0, 1.0) * self.reflection_energy;
+        let pressure_radius = phase * 1.18;
+        let velocity = (self.tracked_vx.powi(2) + self.tracked_vy.powi(2))
+            .sqrt()
+            .min(0.32);
+        let tail_x = (self.tracked_x - self.tracked_vx.signum() * 0.24).clamp(0.0, 1.0);
+        let tail_y = (self.tracked_y - self.tracked_vy.signum() * 0.18).clamp(0.0, 1.0);
+
+        for (cell, color) in grid.iter_mut().enumerate() {
+            let x = (cell % GRID_X) as f32 / (GRID_X - 1) as f32;
+            let y = (cell / GRID_X) as f32 / (GRID_Y - 1) as f32;
+            let object_distance =
+                ((x - self.tracked_x).powi(2) + (y - self.tracked_y).powi(2)).sqrt();
+            let object_core =
+                (1.0 - object_distance * 4.8).clamp(0.0, 1.0) * (0.18 + self.event_energy * 0.82);
+            let tail_distance = ((x - tail_x).powi(2) + (y - tail_y).powi(2)).sqrt();
+            let motion_wake = (1.0 - tail_distance * 3.4).clamp(0.0, 1.0)
+                * velocity
+                * 2.2
+                * (0.30 + self.action_mix * 0.70);
+            let radial = ((x - self.tracked_x).powi(2) + (y - self.tracked_y).powi(2)).sqrt();
+            let pressure_shell =
+                (1.0 - (radial - pressure_radius).abs() * 8.0).clamp(0.0, 1.0) * pressure;
+            let edge = ((x - 0.5).abs() * 2.0).powf(1.5);
+            let rear_reflection = edge * y.powf(1.7) * rear_echo;
+            let ceiling_reflection =
+                edge * (1.0 - y).powf(2.0) * height_return * (0.35 + self.height_energy * 0.65);
+            let ignition_focus = (1.0 - object_distance * 7.0).clamp(0.0, 1.0) * ignition;
+            let content_lock = (1.0 - object_distance * 2.0).clamp(0.0, 1.0) * 0.08;
+
+            for channel in 0..3 {
+                let signature = match self.event_kind {
+                    1 => {
+                        if channel == 0 {
+                            0.82
+                        } else if channel == 1 {
+                            0.30
+                        } else {
+                            0.08
+                        }
+                    }
+                    3 => {
+                        if channel == 2 {
+                            0.88
+                        } else if channel == 1 {
+                            0.56
+                        } else {
+                            0.12
+                        }
+                    }
+                    _ => self.palette_primary[channel],
+                };
+                let event_color = self.palette_accent[channel] * 0.62 + signature * 0.38;
+                color[channel] = (color[channel] * (1.0 - content_lock)
+                    + self.palette_primary[channel] * content_lock
+                    + object_core * self.palette_primary[channel] * 0.38
+                    + motion_wake * event_color * 0.44
+                    + ignition_focus * event_color * 0.78
+                    + pressure_shell * event_color * 0.54
+                    + rear_reflection * self.palette_accent[channel] * 0.38
+                    + ceiling_reflection * event_color * 0.34)
+                    .clamp(0.0, 1.0);
+            }
+        }
+    }
 }
 
 fn usage() {
@@ -1291,6 +1455,7 @@ fn usage() {
            --smoothing N      Previous-color weight, 0.0 to 0.95 (default: 0.42)\n\
            --cinema-x         Enable experimental spatial cinema master\n\
            --cinema-x2        Enable deep-room immersion and true dynamic range\n\
+           --cinema-x3        Enable tracked objects and choreographed reflections\n\
            --no-audio         Disable system-audio impact response\n\
            --preview          Capture and print colors without changing lighting\n\
            --help             Show this help"
@@ -1308,6 +1473,7 @@ fn parse_args() -> Result<Config, String> {
         audio: true,
         cinema_x: false,
         cinema_x2: false,
+        cinema_x3: false,
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1345,6 +1511,11 @@ fn parse_args() -> Result<Config, String> {
             "--cinema-x2" => {
                 config.cinema_x = true;
                 config.cinema_x2 = true;
+            }
+            "--cinema-x3" => {
+                config.cinema_x = true;
+                config.cinema_x2 = true;
+                config.cinema_x3 = true;
             }
             "--no-audio" => config.audio = false,
             "--help" | "-h" => {
@@ -1507,7 +1678,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Some(DirectBridge::connect()?)
     };
-    if config.cinema_x2 {
+    if config.cinema_x3 {
+        println!("Cinema X3 object master: tracking / spectral events / staged reflections.");
+    } else if config.cinema_x2 {
         println!("Cinema X2 immersion master: projection / fly-bys / deep room / dynamic range.");
     } else if config.cinema_x {
         println!("Cinema X spatial master: front / center / surround / height / LFE.");
@@ -1543,7 +1716,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ]
                     })
                     .unwrap_or([0.0; 13]);
-                cinematic.mix(&mut grid, audio, config.cinema_x, config.cinema_x2);
+                cinematic.mix(
+                    &mut grid,
+                    audio,
+                    config.cinema_x,
+                    config.cinema_x2,
+                    config.cinema_x3,
+                );
                 let reactive_smoothing =
                     (config.smoothing - cinematic.impact * 0.22).clamp(0.08, 0.95);
                 let colors = smooth(&mut previous, grid, reactive_smoothing, !config.cinema_x2);
