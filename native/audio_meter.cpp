@@ -67,7 +67,11 @@ int main() {
     float peak = 0.0f, left = 0.0f, right = 0.0f;
     double center_energy = 0.0, side_energy = 0.0;
     std::vector<float> samples;
+    std::vector<float> left_samples;
+    std::vector<float> right_samples;
     samples.reserve(2048);
+    left_samples.reserve(2048);
+    right_samples.reserve(2048);
     const float frequencies[8]{60, 120, 250, 500, 1000, 2200, 4800, 9000};
     const float gains[8]{22, 18, 14, 12, 11, 12, 15, 20};
 
@@ -91,9 +95,13 @@ int main() {
                     center_energy += mono * mono;
                     side_energy += side * side;
                     samples.push_back(mono);
+                    left_samples.push_back(l);
+                    right_samples.push_back(r);
                 }
             } else {
                 samples.insert(samples.end(), frames, 0.0f);
+                left_samples.insert(left_samples.end(), frames, 0.0f);
+                right_samples.insert(right_samples.end(), frames, 0.0f);
             }
             capture->ReleaseBuffer(frames);
             capture->GetNextPacketSize(&packet);
@@ -103,12 +111,28 @@ int main() {
             std::cout << peak << ',' << left << ',' << right;
             for (int band = 0; band < 8; ++band)
                 std::cout << ',' << clamp01(goertzel(samples, frequencies[band], static_cast<float>(format->nSamplesPerSec)) * gains[band]);
-            std::cout << ',' << clamp01(static_cast<float>(std::sqrt(center_energy / samples.size()) * 5.0))
-                      << ',' << clamp01(static_cast<float>(std::sqrt(side_energy / samples.size()) * 7.0));
+            const float center_rms = static_cast<float>(std::sqrt(center_energy / samples.size()));
+            const float side_rms = static_cast<float>(std::sqrt(side_energy / samples.size()));
+            const auto spectral_pan = [&](float frequency) {
+                const float l = goertzel(left_samples, frequency, static_cast<float>(format->nSamplesPerSec));
+                const float r = goertzel(right_samples, frequency, static_cast<float>(format->nSamplesPerSec));
+                return l + r > 0.000001f ? r / (l + r) : 0.5f;
+            };
+            const float coherence = center_rms / (center_rms + side_rms + 0.000001f);
+            const float crest = peak / (center_rms * 4.0f + 0.000001f);
+            std::cout << ',' << clamp01(center_rms * 5.0f)
+                      << ',' << clamp01(side_rms * 7.0f)
+                      << ',' << clamp01(spectral_pan(120.0f))
+                      << ',' << clamp01(spectral_pan(1000.0f))
+                      << ',' << clamp01(spectral_pan(4800.0f))
+                      << ',' << clamp01(coherence)
+                      << ',' << clamp01(crest);
             std::cout << '\n';
             std::cout.flush();
             peak = left = right = 0.0f;
             samples.clear();
+            left_samples.clear();
+            right_samples.clear();
             center_energy = side_energy = 0.0;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));

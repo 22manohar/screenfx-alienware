@@ -135,12 +135,14 @@ struct Config {
     cinema_x4: bool,
     cinema_x5: bool,
     cinema_x6: bool,
+    cinema_x7: bool,
 }
 const GRID_X: usize = 10;
 const GRID_Y: usize = 6;
 const CELLS: usize = GRID_X * GRID_Y;
 const TRAILS: usize = 8;
 const THEATER_OBJECTS: usize = 6;
+const AUDIO_VALUES: usize = 18;
 
 #[derive(Clone, Copy)]
 struct SoundTrail {
@@ -237,6 +239,9 @@ struct AudioLevels {
     bands: [AtomicU32; 8],
     center: AtomicU32,
     side: AtomicU32,
+    directional: [AtomicU32; 3],
+    coherence: AtomicU32,
+    crest: AtomicU32,
 }
 
 fn start_audio_meter() -> Option<(Child, Arc<AudioLevels>)> {
@@ -255,6 +260,9 @@ fn start_audio_meter() -> Option<(Child, Arc<AudioLevels>)> {
         bands: std::array::from_fn(|_| AtomicU32::new(0)),
         center: AtomicU32::new(0),
         side: AtomicU32::new(0),
+        directional: std::array::from_fn(|_| AtomicU32::new(0)),
+        coherence: AtomicU32::new(0),
+        crest: AtomicU32::new(0),
     });
     let shared = Arc::clone(&level);
     thread::spawn(move || {
@@ -267,7 +275,7 @@ fn start_audio_meter() -> Option<(Child, Arc<AudioLevels>)> {
                 .split(',')
                 .filter_map(|value| value.parse().ok())
                 .collect();
-            if values.len() == 13 {
+            if values.len() >= 13 {
                 shared
                     .peak
                     .store(values[0].clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
@@ -289,6 +297,20 @@ fn start_audio_meter() -> Option<(Child, Arc<AudioLevels>)> {
                 shared
                     .side
                     .store(values[12].clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                if values.len() >= AUDIO_VALUES {
+                    for band in 0..3 {
+                        shared.directional[band].store(
+                            values[band + 13].clamp(0.0, 1.0).to_bits(),
+                            Ordering::Relaxed,
+                        );
+                    }
+                    shared
+                        .coherence
+                        .store(values[16].clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                    shared
+                        .crest
+                        .store(values[17].clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                }
             }
         }
     });
@@ -381,6 +403,16 @@ struct CinematicState {
     auditorium_wave: [[[f32; 3]; GRID_X]; GRID_Y],
     auditorium_previous: [[[f32; 3]; GRID_X]; GRID_Y],
     auditorium_envelopment: f32,
+    director_mode: u8,
+    director_hold: u8,
+    director_transition: f32,
+    contrast_reserve: f32,
+    foreground_x: f32,
+    foreground_velocity: f32,
+    impact_sequence_phase: f32,
+    impact_sequence_energy: f32,
+    score_sweep: f32,
+    cinematic_hush: f32,
     trails: [SoundTrail; TRAILS],
     trail_cursor: usize,
 }
@@ -482,6 +514,16 @@ impl CinematicState {
             auditorium_wave: [[[0.0; 3]; GRID_X]; GRID_Y],
             auditorium_previous: [[[0.0; 3]; GRID_X]; GRID_Y],
             auditorium_envelopment: 0.0,
+            director_mode: 1,
+            director_hold: 0,
+            director_transition: 0.0,
+            contrast_reserve: 0.5,
+            foreground_x: 0.5,
+            foreground_velocity: 0.0,
+            impact_sequence_phase: 1.0,
+            impact_sequence_energy: 0.0,
+            score_sweep: 0.0,
+            cinematic_hush: 0.0,
             trails: [SoundTrail {
                 x: 0.5,
                 y: 1.0,
@@ -497,13 +539,14 @@ impl CinematicState {
     fn mix(
         &mut self,
         grid: &mut [[f32; 3]; CELLS],
-        mut audio: [f32; 13],
+        mut audio: [f32; AUDIO_VALUES],
         cinema_x: bool,
         cinema_x2: bool,
         cinema_x3: bool,
         cinema_x4: bool,
         cinema_x5: bool,
         cinema_x6: bool,
+        cinema_x7: bool,
     ) {
         self.show_frame = self.show_frame.saturating_add(1);
         let target_gain = (0.62 / audio[0].max(0.025)).clamp(1.0, 8.0);
@@ -1114,9 +1157,16 @@ impl CinematicState {
         if cinema_x6 {
             self.cinema_x6_auditorium_wavefield(grid, audio);
         }
+        if cinema_x7 {
+            self.cinema_x7_intent_director(grid, audio);
+        }
     }
 
-    fn cinema_x_spatial_master(&mut self, grid: &mut [[f32; 3]; CELLS], audio: [f32; 13]) {
+    fn cinema_x_spatial_master(
+        &mut self,
+        grid: &mut [[f32; 3]; CELLS],
+        audio: [f32; AUDIO_VALUES],
+    ) {
         let bass = ((audio[3] + audio[4] + audio[5]) / 3.0).powf(1.05);
         let treble = ((audio[8] + audio[9] + audio[10]) / 3.0).powf(1.08);
         let stereo_total = (audio[1] + audio[2]).max(0.001);
@@ -1232,7 +1282,11 @@ impl CinematicState {
         }
     }
 
-    fn cinema_x2_immersion_master(&mut self, grid: &mut [[f32; 3]; CELLS], audio: [f32; 13]) {
+    fn cinema_x2_immersion_master(
+        &mut self,
+        grid: &mut [[f32; 3]; CELLS],
+        audio: [f32; AUDIO_VALUES],
+    ) {
         let bass = ((audio[3] + audio[4] + audio[5]) / 3.0).powf(1.05);
         let mid = ((audio[6] + audio[7]) * 0.5).powf(1.08);
         let treble = ((audio[8] + audio[9] + audio[10]) / 3.0).powf(1.08);
@@ -1383,7 +1437,11 @@ impl CinematicState {
         }
     }
 
-    fn cinema_x3_object_master(&mut self, grid: &mut [[f32; 3]; CELLS], audio: [f32; 13]) {
+    fn cinema_x3_object_master(
+        &mut self,
+        grid: &mut [[f32; 3]; CELLS],
+        audio: [f32; AUDIO_VALUES],
+    ) {
         let mut flux = [0.0f32; 8];
         for band in 0..8 {
             flux[band] = (audio[band + 3] - self.previous_bands[band]).max(0.0);
@@ -1509,7 +1567,11 @@ impl CinematicState {
         }
     }
 
-    fn cinema_x4_temporal_director(&mut self, grid: &mut [[f32; 3]; CELLS], audio: [f32; 13]) {
+    fn cinema_x4_temporal_director(
+        &mut self,
+        grid: &mut [[f32; 3]; CELLS],
+        audio: [f32; AUDIO_VALUES],
+    ) {
         let bass = ((audio[3] + audio[4] + audio[5]) / 3.0).powf(1.05);
         let treble = ((audio[8] + audio[9] + audio[10]) / 3.0).powf(1.08);
         let energy_target = (audio[0] * 0.30
@@ -1620,7 +1682,11 @@ impl CinematicState {
         }
     }
 
-    fn cinema_x5_virtual_theater(&mut self, grid: &mut [[f32; 3]; CELLS], audio: [f32; 13]) {
+    fn cinema_x5_virtual_theater(
+        &mut self,
+        grid: &mut [[f32; 3]; CELLS],
+        audio: [f32; AUDIO_VALUES],
+    ) {
         let bass = ((audio[3] + audio[4] + audio[5]) / 3.0).powf(1.05);
         let mid = ((audio[6] + audio[7]) * 0.5).powf(1.06);
         let treble = ((audio[8] + audio[9] + audio[10]) / 3.0).powf(1.08);
@@ -1786,12 +1852,31 @@ impl CinematicState {
         }
     }
 
-    fn cinema_x6_auditorium_wavefield(&mut self, grid: &mut [[f32; 3]; CELLS], audio: [f32; 13]) {
+    fn cinema_x6_auditorium_wavefield(
+        &mut self,
+        grid: &mut [[f32; 3]; CELLS],
+        audio: [f32; AUDIO_VALUES],
+    ) {
         let bass = ((audio[3] + audio[4] + audio[5]) / 3.0).powf(1.08);
         let mid = ((audio[6] + audio[7]) * 0.5).powf(1.06);
         let treble = ((audio[8] + audio[9] + audio[10]) / 3.0).powf(1.10);
         let stereo_total = (audio[1] + audio[2]).max(0.001);
         let stereo_x = (audio[2] / stereo_total).clamp(0.0, 1.0);
+        let bass_x = if audio[13] > 0.001 {
+            audio[13]
+        } else {
+            stereo_x
+        };
+        let mid_x = if audio[14] > 0.001 {
+            audio[14]
+        } else {
+            stereo_x
+        };
+        let treble_x = if audio[15] > 0.001 {
+            audio[15]
+        } else {
+            stereo_x
+        };
         let center = audio[11].powf(1.08);
         let side = audio[12].powf(1.05);
         self.auditorium_envelopment = self.auditorium_envelopment * 0.91
@@ -1856,7 +1941,7 @@ impl CinematicState {
         let sources = [
             (self.tracked_x, event_y, event_energy, 0.20, event_signature),
             (
-                stereo_x,
+                bass_x,
                 0.98,
                 bass * (0.025 + self.music_mix * 0.024 + self.action_mix * 0.030),
                 0.24,
@@ -1870,14 +1955,14 @@ impl CinematicState {
                 [0.28, 0.62, 1.0],
             ),
             (
-                stereo_x,
+                treble_x,
                 0.05,
                 treble * (0.018 + self.music_mix * 0.022),
                 0.16,
                 [0.025, 0.46, 1.0],
             ),
             (
-                (self.tracked_x * 0.62 + stereo_x * 0.38).clamp(0.0, 1.0),
+                (self.tracked_x * 0.38 + mid_x * 0.62).clamp(0.0, 1.0),
                 0.34,
                 mid * (0.012 + self.music_mix * 0.018 + self.dialogue_mix * 0.010),
                 0.20,
@@ -1943,6 +2028,162 @@ impl CinematicState {
             }
         }
     }
+
+    fn cinema_x7_intent_director(
+        &mut self,
+        grid: &mut [[f32; 3]; CELLS],
+        audio: [f32; AUDIO_VALUES],
+    ) {
+        let bass = ((audio[3] + audio[4] + audio[5]) / 3.0).powf(1.08);
+        let mid = ((audio[6] + audio[7]) * 0.5).powf(1.06);
+        let treble = ((audio[8] + audio[9] + audio[10]) / 3.0).powf(1.10);
+        let bass_x = if bass > 0.008 {
+            audio[13]
+        } else {
+            self.foreground_x
+        };
+        let mid_x = if mid > 0.008 {
+            audio[14]
+        } else {
+            self.foreground_x
+        };
+        let treble_x = if treble > 0.008 {
+            audio[15]
+        } else {
+            self.foreground_x
+        };
+        let coherence = audio[16];
+        let crest = audio[17];
+
+        let scores = [
+            self.dialogue_mix * 0.92 + audio[11] * coherence * 0.48,
+            self.ambience_mix * 0.82 + audio[12] * 0.56,
+            self.music_mix * 0.88 + self.beat_confidence * 0.38 + mid * 0.22,
+            self.action_mix * 0.88 + self.master_impact * 0.54 + crest * self.spectral_flux * 0.46,
+        ];
+        let mut target_mode = 0usize;
+        for mode in 1..scores.len() {
+            if scores[mode] > scores[target_mode] {
+                target_mode = mode;
+            }
+        }
+        if self.director_hold > 0 {
+            self.director_hold -= 1;
+        } else if target_mode as u8 != self.director_mode
+            && scores[target_mode] > scores[self.director_mode as usize] + 0.08
+        {
+            self.director_mode = target_mode as u8;
+            self.director_hold = 24;
+            self.director_transition = 1.0;
+        }
+        self.director_transition *= 0.92;
+
+        let directional_target = match self.director_mode {
+            0 => 0.5,
+            1 => (audio[12] * treble_x + (1.0 - audio[12]) * mid_x).clamp(0.0, 1.0),
+            2 => (mid_x * 0.62 + treble_x * 0.23 + bass_x * 0.15).clamp(0.0, 1.0),
+            _ => (bass_x * 0.50 + mid_x * 0.30 + self.tracked_x * 0.20).clamp(0.0, 1.0),
+        };
+        self.foreground_velocity =
+            self.foreground_velocity * 0.76 + (directional_target - self.foreground_x) * 0.24;
+        self.foreground_x =
+            (self.foreground_x + self.foreground_velocity.clamp(-0.09, 0.09)).clamp(0.0, 1.0);
+
+        let quiet_target = ((1.0 - audio[0] * 2.8).clamp(0.0, 1.0)
+            * (0.25 + self.dialogue_mix * 0.55 + self.anticipation * 0.45))
+            .clamp(0.0, 0.78);
+        self.cinematic_hush = self.cinematic_hush * 0.91 + quiet_target * 0.09;
+        self.contrast_reserve = (self.contrast_reserve * 0.975
+            + (quiet_target * 0.72 + self.anticipation * 0.35) * 0.025)
+            .clamp(0.0, 0.82);
+
+        let sequence_trigger = self.event_cooldown == 15
+            && (self.director_mode == 3 || crest > 0.54)
+            && self.event_energy > 0.24;
+        if sequence_trigger {
+            self.impact_sequence_phase = 0.0;
+            self.impact_sequence_energy =
+                (self.event_energy * 0.72 + self.contrast_reserve * 0.42).clamp(0.0, 1.0);
+            self.contrast_reserve *= 0.25;
+        }
+        self.impact_sequence_phase =
+            (self.impact_sequence_phase + 0.026 + self.impact_sequence_energy * 0.012).min(1.0);
+        self.impact_sequence_energy *= 0.972;
+        self.score_sweep =
+            (self.score_sweep + 0.006 + self.beat_confidence * 0.010 + self.music_mix * 0.008)
+                % 1.0;
+
+        let sequence_phase = self.impact_sequence_phase;
+        let ignition = (1.0 - sequence_phase * 9.0).clamp(0.0, 1.0) * self.impact_sequence_energy;
+        let front_radius = sequence_phase * 1.12;
+        let side_return = (1.0 - (sequence_phase - 0.44).abs() * 4.2).clamp(0.0, 1.0)
+            * self.impact_sequence_energy;
+        let rear_return = (1.0 - (sequence_phase - 0.72).abs() * 4.8).clamp(0.0, 1.0)
+            * self.impact_sequence_energy;
+        let score_angle = self.score_sweep * std::f32::consts::TAU;
+
+        for (cell, color) in grid.iter_mut().enumerate() {
+            let x = (cell % GRID_X) as f32 / (GRID_X - 1) as f32;
+            let y = (cell / GRID_X) as f32 / (GRID_Y - 1) as f32;
+            let edge = ((x - 0.5).abs() * 2.0).powf(1.6);
+            let rear = y.powf(1.8);
+            let foreground_distance = ((x - self.foreground_x).powi(2) + (y - 0.28).powi(2)).sqrt();
+            let foreground = (1.0 - foreground_distance * 3.8).clamp(0.0, 1.0);
+            let center_distance = ((x - 0.5).powi(2) + (y - 0.12).powi(2)).sqrt();
+            let dialogue_focus =
+                (1.0 - center_distance * 4.4).clamp(0.0, 1.0) * self.dialogue_mix * coherence;
+            let room_envelopment = edge * (0.28 + rear * 0.72) * self.ambience_mix * audio[12];
+            let score_ribbon_a =
+                (score_angle + x * std::f32::consts::TAU * 1.4 - y * 2.6).sin() * 0.5 + 0.5;
+            let score_ribbon_b =
+                (score_angle * -0.82 + x * std::f32::consts::TAU * 1.1 + y * 3.0).sin() * 0.5 + 0.5;
+            let score_field = (score_ribbon_a.powf(3.0) * mid * 0.58
+                + score_ribbon_b.powf(4.0) * treble * 0.42)
+                * self.music_mix;
+            let impact_distance = ((x - self.foreground_x).powi(2) + (y - 0.72).powi(2)).sqrt();
+            let impact_front = (1.0 - (impact_distance - front_radius).abs() * 7.0).clamp(0.0, 1.0)
+                * self.impact_sequence_energy;
+            let side_wave = side_return * edge * (0.35 + rear * 0.65);
+            let rear_wave = rear_return * rear * (1.0 - (x - 0.5).abs() * 0.55);
+            let hush_shape =
+                self.cinematic_hush * (0.08 + edge * 0.14 + rear * 0.06) * (1.0 - ignition * 0.9);
+            let base_gain = (1.0 - hush_shape).clamp(0.72, 1.0);
+
+            for channel in 0..3 {
+                let voice_color = if channel == 2 {
+                    0.54
+                } else if channel == 1 {
+                    0.42
+                } else {
+                    0.22
+                };
+                let clean_impact = if channel == 0 {
+                    0.86
+                } else if channel == 1 {
+                    0.62
+                } else {
+                    0.74
+                };
+                let foreground_color =
+                    self.palette_primary[channel] * 0.58 + self.palette_accent[channel] * 0.42;
+                let mode_light = match self.director_mode {
+                    0 => dialogue_focus * voice_color * 0.34,
+                    1 => room_envelopment * self.palette_accent[channel] * 0.26,
+                    2 => score_field * foreground_color * 0.27,
+                    _ => foreground * crest * foreground_color * 0.30,
+                };
+                color[channel] = (color[channel] * base_gain
+                    + mode_light
+                    + foreground * self.director_transition * foreground_color * 0.12
+                    + ignition * clean_impact * 0.68
+                    + impact_front * foreground_color * 0.44
+                    + side_wave * self.palette_accent[channel] * 0.32
+                    + rear_wave * self.afterglow_color[channel] * 0.28
+                    + bass * rear * if channel == 0 { 0.055 } else { 0.004 })
+                .clamp(0.0, 1.0);
+            }
+        }
+    }
 }
 
 fn usage() {
@@ -1963,6 +2204,7 @@ fn usage() {
            --cinema-x4        Enable temporal buildup, climax, and release direction\n\
            --cinema-x5        Enable persistent multi-object virtual theater\n\
            --cinema-x6        Enable time-of-flight auditorium wave field\n\
+           --cinema-x7        Enable cinematic-intent and stereo-spectrum direction\n\
            --no-audio         Disable system-audio impact response\n\
            --preview          Capture and print colors without changing lighting\n\
            --help             Show this help"
@@ -1984,6 +2226,7 @@ fn parse_args() -> Result<Config, String> {
         cinema_x4: false,
         cinema_x5: false,
         cinema_x6: false,
+        cinema_x7: false,
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -2047,6 +2290,15 @@ fn parse_args() -> Result<Config, String> {
                 config.cinema_x4 = true;
                 config.cinema_x5 = true;
                 config.cinema_x6 = true;
+            }
+            "--cinema-x7" => {
+                config.cinema_x = true;
+                config.cinema_x2 = true;
+                config.cinema_x3 = true;
+                config.cinema_x4 = true;
+                config.cinema_x5 = true;
+                config.cinema_x6 = true;
+                config.cinema_x7 = true;
             }
             "--no-audio" => config.audio = false,
             "--help" | "-h" => {
@@ -2209,7 +2461,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Some(DirectBridge::connect()?)
     };
-    if config.cinema_x6 {
+    if config.cinema_x7 {
+        println!(
+            "Cinema X7 intent director: stereo-spectrum placement / cinematic modes / contrast reserve."
+        );
+    } else if config.cinema_x6 {
         println!("Cinema X6 auditorium: time-of-flight pressure / wavefronts / boundary returns.");
     } else if config.cinema_x5 {
         println!(
@@ -2252,9 +2508,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             f32::from_bits(level.bands[7].load(Ordering::Relaxed)),
                             f32::from_bits(level.center.load(Ordering::Relaxed)),
                             f32::from_bits(level.side.load(Ordering::Relaxed)),
+                            f32::from_bits(level.directional[0].load(Ordering::Relaxed)),
+                            f32::from_bits(level.directional[1].load(Ordering::Relaxed)),
+                            f32::from_bits(level.directional[2].load(Ordering::Relaxed)),
+                            f32::from_bits(level.coherence.load(Ordering::Relaxed)),
+                            f32::from_bits(level.crest.load(Ordering::Relaxed)),
                         ]
                     })
-                    .unwrap_or([0.0; 13]);
+                    .unwrap_or([0.0; AUDIO_VALUES]);
                 cinematic.mix(
                     &mut grid,
                     audio,
@@ -2264,6 +2525,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     config.cinema_x4,
                     config.cinema_x5,
                     config.cinema_x6,
+                    config.cinema_x7,
                 );
                 let reactive_smoothing =
                     (config.smoothing - cinematic.impact * 0.22).clamp(0.08, 0.95);

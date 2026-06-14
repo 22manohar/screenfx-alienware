@@ -32,5 +32,5 @@ New-Item -ItemType Directory -Force -Path "$output\direct", "$output\audio" | Ou
 Copy-Item "target\release\screenfx.exe" "$output\screenfx.exe" -Force
 Copy-Item "native\DarfonBridge.exe" "$output\direct\DarfonBridge.exe" -Force
 Copy-Item "native\AudioMeter.exe" "$output\audio\AudioMeter.exe" -Force
-Copy-Item "Start ScreenFX.cmd", "Start ScreenFX Audio.cmd", "Start ScreenFX Cinema X.cmd", "Start ScreenFX Cinema X2.cmd", "Start ScreenFX Cinema X3.cmd", "Start ScreenFX Cinema X4.cmd", "Start ScreenFX Cinema X5.cmd", "Start ScreenFX Cinema X6.cmd", "Stop ScreenFX.cmd", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md" -Destination $output -Force
+Copy-Item "Start ScreenFX.cmd", "Start ScreenFX Audio.cmd", "Start ScreenFX Cinema X.cmd", "Start ScreenFX Cinema X2.cmd", "Start ScreenFX Cinema X3.cmd", "Start ScreenFX Cinema X4.cmd", "Start ScreenFX Cinema X5.cmd", "Start ScreenFX Cinema X6.cmd", "Start ScreenFX Cinema X7.cmd", "Stop ScreenFX.cmd", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md" -Destination $output -Force
 Write-Host "Built $output"

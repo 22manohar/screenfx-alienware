@@ -34,6 +34,7 @@ structure intact, then run:
 - `Start ScreenFX Cinema X4.cmd`: temporal buildup, climax, and afterglow
 - `Start ScreenFX Cinema X5.cmd`: persistent multi-object virtual theater
 - `Start ScreenFX Cinema X6.cmd`: time-of-flight auditorium wave field
+- `Start ScreenFX Cinema X7.cmd`: cinematic-intent director with stereo-spectrum placement
 - `Stop ScreenFX.cmd`: stop ScreenFX and restart Alienware Command Center FX
 
 ScreenFX temporarily stops `AlienFXSubAgent.exe` while running because AWCC and
@@ -75,6 +76,7 @@ screenfx.exe --fps 20 --lighting-fps 20 --brightness 1.20 --saturation 2.00 --sm
 - `--cinema-x4`: add scene-scale pacing and temporal direction
 - `--cinema-x5`: add simultaneous objects, wall reflections, and spatial memory
 - `--cinema-x6`: add pressure propagation, arrival timing, and boundary returns
+- `--cinema-x7`: add cinematic modes, contrast reserve, and frequency-specific direction
 - `--preview`: analyze and print colors without touching keyboard lighting
 
 ## Architecture
