@@ -133,11 +133,13 @@ struct Config {
     cinema_x2: bool,
     cinema_x3: bool,
     cinema_x4: bool,
+    cinema_x5: bool,
 }
 const GRID_X: usize = 10;
 const GRID_Y: usize = 6;
 const CELLS: usize = GRID_X * GRID_Y;
 const TRAILS: usize = 8;
+const THEATER_OBJECTS: usize = 6;
 
 #[derive(Clone, Copy)]
 struct SoundTrail {
@@ -146,6 +148,18 @@ struct SoundTrail {
     vx: f32,
     vy: f32,
     life: f32,
+    color: [f32; 3],
+}
+
+#[derive(Clone, Copy)]
+struct TheaterObject {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    energy: f32,
+    radius: f32,
+    age: f32,
     color: [f32; 3],
 }
 
@@ -359,6 +373,10 @@ struct CinematicState {
     afterglow: f32,
     afterglow_color: [f32; 3],
     pacing_phase: f32,
+    theater_objects: [TheaterObject; THEATER_OBJECTS],
+    theater_cursor: usize,
+    room_memory: [[[f32; 3]; GRID_X]; GRID_Y],
+    theater_phase: f32,
     trails: [SoundTrail; TRAILS],
     trail_cursor: usize,
 }
@@ -444,6 +462,19 @@ impl CinematicState {
             afterglow: 0.0,
             afterglow_color: [0.15, 0.35, 0.85],
             pacing_phase: 0.0,
+            theater_objects: [TheaterObject {
+                x: 0.5,
+                y: 0.5,
+                vx: 0.0,
+                vy: 0.0,
+                energy: 0.0,
+                radius: 0.0,
+                age: 1.0,
+                color: [0.0; 3],
+            }; THEATER_OBJECTS],
+            theater_cursor: 0,
+            room_memory: [[[0.0; 3]; GRID_X]; GRID_Y],
+            theater_phase: 0.0,
             trails: [SoundTrail {
                 x: 0.5,
                 y: 1.0,
@@ -464,6 +495,7 @@ impl CinematicState {
         cinema_x2: bool,
         cinema_x3: bool,
         cinema_x4: bool,
+        cinema_x5: bool,
     ) {
         self.show_frame = self.show_frame.saturating_add(1);
         let target_gain = (0.62 / audio[0].max(0.025)).clamp(1.0, 8.0);
@@ -1068,6 +1100,9 @@ impl CinematicState {
         if cinema_x4 {
             self.cinema_x4_temporal_director(grid, audio);
         }
+        if cinema_x5 {
+            self.cinema_x5_virtual_theater(grid, audio);
+        }
     }
 
     fn cinema_x_spatial_master(&mut self, grid: &mut [[f32; 3]; CELLS], audio: [f32; 13]) {
@@ -1573,6 +1608,172 @@ impl CinematicState {
             }
         }
     }
+
+    fn cinema_x5_virtual_theater(&mut self, grid: &mut [[f32; 3]; CELLS], audio: [f32; 13]) {
+        let bass = ((audio[3] + audio[4] + audio[5]) / 3.0).powf(1.05);
+        let mid = ((audio[6] + audio[7]) * 0.5).powf(1.06);
+        let treble = ((audio[8] + audio[9] + audio[10]) / 3.0).powf(1.08);
+        let stereo_total = (audio[1] + audio[2]).max(0.001);
+        let stereo_x = (audio[2] / stereo_total).clamp(0.0, 1.0);
+        let object_trigger =
+            (self.spectral_flux * 1.75 + self.master_impact * 0.62 + self.scene_flash * 0.44)
+                .clamp(0.0, 1.0);
+
+        // X3 opens the event window at 15. Spawn once on that leading edge so
+        // a cinematic hit becomes one readable moving source, not a bright
+        // stack of near-identical objects created across consecutive frames.
+        if object_trigger > 0.20 && self.event_cooldown == 15 {
+            let dominant = if bass > mid * 1.12 && bass > treble * 1.08 {
+                1
+            } else if treble > bass * 1.12 && treble > mid * 1.08 {
+                3
+            } else {
+                2
+            };
+            let source_y = match dominant {
+                1 => 0.90,
+                3 => 0.10,
+                _ => self.motion_center_y.clamp(0.15, 0.82),
+            };
+            let source_x = (stereo_x * 0.56 + self.motion_center * 0.44).clamp(0.04, 0.96);
+            let direction_x =
+                ((stereo_x - 0.5) * 0.13 + self.motion_direction * 0.7).clamp(-0.12, 0.12);
+            let direction_y = match dominant {
+                1 => -0.045,
+                3 => 0.035,
+                _ => self.motion_direction_y.clamp(-0.05, 0.05),
+            };
+            let signature = match dominant {
+                1 => [1.0, 0.28, 0.06],
+                3 => [0.08, 0.58, 1.0],
+                _ => self.palette_accent,
+            };
+            let color = std::array::from_fn(|channel| {
+                self.palette_primary[channel] * 0.35 + signature[channel] * 0.65
+            });
+            self.theater_objects[self.theater_cursor] = TheaterObject {
+                x: source_x,
+                y: source_y,
+                vx: direction_x,
+                vy: direction_y,
+                energy: object_trigger,
+                radius: 0.035,
+                age: 0.0,
+                color,
+            };
+            self.theater_cursor = (self.theater_cursor + 1) % THEATER_OBJECTS;
+        }
+
+        for object in &mut self.theater_objects {
+            if object.energy <= 0.003 {
+                continue;
+            }
+            object.x += object.vx;
+            object.y += object.vy;
+            if object.x < 0.0 || object.x > 1.0 {
+                object.x = object.x.clamp(0.0, 1.0);
+                object.vx *= -0.72;
+                object.energy *= 0.84;
+            }
+            if object.y < 0.0 || object.y > 1.0 {
+                object.y = object.y.clamp(0.0, 1.0);
+                object.vy *= -0.68;
+                object.energy *= 0.82;
+            }
+            object.vx *= 0.988;
+            object.vy *= 0.988;
+            object.radius = (object.radius + 0.010 + object.energy * 0.004).min(0.62);
+            object.age = (object.age + 0.018).min(1.0);
+            object.energy *= 0.976;
+        }
+
+        // The theater has persistent surfaces. Light deposited at the rear and
+        // sides diffuses through the room instead of vanishing next frame.
+        let previous_memory = self.room_memory;
+        for row in 0..GRID_Y {
+            for column in 0..GRID_X {
+                for channel in 0..3 {
+                    let mut neighbor_sum = 0.0;
+                    let mut neighbors = 0.0f32;
+                    if row > 0 {
+                        neighbor_sum += previous_memory[row - 1][column][channel];
+                        neighbors += 1.0;
+                    }
+                    if row + 1 < GRID_Y {
+                        neighbor_sum += previous_memory[row + 1][column][channel];
+                        neighbors += 1.0;
+                    }
+                    if column > 0 {
+                        neighbor_sum += previous_memory[row][column - 1][channel];
+                        neighbors += 1.0;
+                    }
+                    if column + 1 < GRID_X {
+                        neighbor_sum += previous_memory[row][column + 1][channel];
+                        neighbors += 1.0;
+                    }
+                    self.room_memory[row][column][channel] = previous_memory[row][column][channel]
+                        * 0.91
+                        + neighbor_sum / neighbors.max(1.0) * 0.045;
+                }
+            }
+        }
+        self.theater_phase = (self.theater_phase + 0.006 + self.narrative_energy * 0.008) % 1.0;
+        let room_breath = (self.theater_phase * std::f32::consts::TAU)
+            .sin()
+            .mul_add(0.5, 0.5);
+
+        for (cell, color) in grid.iter_mut().enumerate() {
+            let row = cell / GRID_X;
+            let column = cell % GRID_X;
+            let x = column as f32 / (GRID_X - 1) as f32;
+            let y = row as f32 / (GRID_Y - 1) as f32;
+            let edge = ((x - 0.5).abs() * 2.0).powf(1.5);
+            let mut object_light = [0.0f32; 3];
+            let mut reflection_light = [0.0f32; 3];
+
+            for object in &self.theater_objects {
+                if object.energy <= 0.003 {
+                    continue;
+                }
+                let distance = ((x - object.x).powi(2) + (y - object.y).powi(2)).sqrt();
+                let core = (1.0 - distance * 5.0).clamp(0.0, 1.0)
+                    * object.energy
+                    * (1.0 - object.age * 0.55);
+                let shell = (1.0 - (distance - object.radius).abs() * 8.0).clamp(0.0, 1.0)
+                    * object.energy
+                    * (0.35 + object.age * 0.65);
+                let left_reflection = (1.0 - (x + object.x).abs() * 2.3).clamp(0.0, 1.0);
+                let right_reflection =
+                    (1.0 - ((1.0 - x) + (1.0 - object.x)).abs() * 2.3).clamp(0.0, 1.0);
+                let rear_reflection =
+                    (1.0 - ((1.0 - y) + (1.0 - object.y)).abs() * 2.0).clamp(0.0, 1.0);
+                let reflected = (left_reflection + right_reflection + rear_reflection).min(1.0)
+                    * object.energy
+                    * object.age
+                    * 0.24;
+                for channel in 0..3 {
+                    object_light[channel] += object.color[channel] * (core * 0.65 + shell * 0.48);
+                    reflection_light[channel] += object.color[channel] * reflected;
+                }
+            }
+
+            for channel in 0..3 {
+                let deposit = (reflection_light[channel] * 0.10
+                    + object_light[channel] * edge * y * 0.025)
+                    .clamp(0.0, 0.08);
+                self.room_memory[row][column][channel] =
+                    (self.room_memory[row][column][channel] + deposit).clamp(0.0, 0.28);
+                let room_presence = self.room_memory[row][column][channel]
+                    * (0.28 + self.ambience_mix * 0.45 + self.action_mix * 0.22)
+                    * (0.82 + room_breath * 0.18);
+                color[channel] = (color[channel]
+                    + object_light[channel] * 0.34
+                    + reflection_light[channel] * 0.42
+                    + room_presence)
+                    .clamp(0.0, 1.0);
+            }
+        }
+    }
 }
 
 fn usage() {
@@ -1591,6 +1792,7 @@ fn usage() {
            --cinema-x2        Enable deep-room immersion and true dynamic range\n\
            --cinema-x3        Enable tracked objects and choreographed reflections\n\
            --cinema-x4        Enable temporal buildup, climax, and release direction\n\
+           --cinema-x5        Enable persistent multi-object virtual theater\n\
            --no-audio         Disable system-audio impact response\n\
            --preview          Capture and print colors without changing lighting\n\
            --help             Show this help"
@@ -1610,6 +1812,7 @@ fn parse_args() -> Result<Config, String> {
         cinema_x2: false,
         cinema_x3: false,
         cinema_x4: false,
+        cinema_x5: false,
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1658,6 +1861,13 @@ fn parse_args() -> Result<Config, String> {
                 config.cinema_x2 = true;
                 config.cinema_x3 = true;
                 config.cinema_x4 = true;
+            }
+            "--cinema-x5" => {
+                config.cinema_x = true;
+                config.cinema_x2 = true;
+                config.cinema_x3 = true;
+                config.cinema_x4 = true;
+                config.cinema_x5 = true;
             }
             "--no-audio" => config.audio = false,
             "--help" | "-h" => {
@@ -1820,7 +2030,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Some(DirectBridge::connect()?)
     };
-    if config.cinema_x4 {
+    if config.cinema_x5 {
+        println!(
+            "Cinema X5 virtual theater: multi-object field / wall reflections / spatial memory."
+        );
+    } else if config.cinema_x4 {
         println!("Cinema X4 temporal director: anticipation / climax / release / afterglow.");
     } else if config.cinema_x3 {
         println!("Cinema X3 object master: tracking / spectral events / staged reflections.");
@@ -1867,6 +2081,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     config.cinema_x2,
                     config.cinema_x3,
                     config.cinema_x4,
+                    config.cinema_x5,
                 );
                 let reactive_smoothing =
                     (config.smoothing - cinematic.impact * 0.22).clamp(0.08, 0.95);
