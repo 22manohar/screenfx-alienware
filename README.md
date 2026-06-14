@@ -29,6 +29,7 @@ structure intact, then run:
 - `Start ScreenFX.cmd`: stable screen-reactive mode
 - `Start ScreenFX Audio.cmd`: screen and system-audio reactive mode
 - `Start ScreenFX Cinema X.cmd`: experimental spatial cinema mode
+- `Start ScreenFX Cinema X2.cmd`: deep-room immersion with true dynamic range
 - `Stop ScreenFX.cmd`: stop ScreenFX and restart Alienware Command Center FX
 
 ScreenFX temporarily stops `AlienFXSubAgent.exe` while running because AWCC and
@@ -65,6 +66,7 @@ screenfx.exe --fps 20 --lighting-fps 20 --brightness 1.20 --saturation 2.00 --sm
 - `--smoothing N`: previous-color weight, 0.0-0.95
 - `--no-audio`: disable audio-reactive effects
 - `--cinema-x`: enable experimental front/center/surround/height lighting
+- `--cinema-x2`: add screen-to-keyboard projection, fly-bys, and true blacks
 - `--preview`: analyze and print colors without touching keyboard lighting
 
 ## Architecture

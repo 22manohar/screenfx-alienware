@@ -130,6 +130,7 @@ struct Config {
     preview: bool,
     audio: bool,
     cinema_x: bool,
+    cinema_x2: bool,
 }
 const GRID_X: usize = 10;
 const GRID_Y: usize = 6;
@@ -326,6 +327,14 @@ struct CinematicState {
     lfe_pressure: f32,
     center_voice: f32,
     spatial_burst: f32,
+    projection_field: [[[f32; 3]; GRID_X]; GRID_Y],
+    room_tension: f32,
+    silence_depth: f32,
+    flyby_phase: f32,
+    flyby_energy: f32,
+    flyby_direction: f32,
+    impact_memory: f32,
+    dynamic_scale: f32,
     trails: [SoundTrail; TRAILS],
     trail_cursor: usize,
 }
@@ -381,6 +390,14 @@ impl CinematicState {
             lfe_pressure: 0.0,
             center_voice: 0.0,
             spatial_burst: 0.0,
+            projection_field: [[[0.0; 3]; GRID_X]; GRID_Y],
+            room_tension: 0.0,
+            silence_depth: 0.0,
+            flyby_phase: 1.0,
+            flyby_energy: 0.0,
+            flyby_direction: 1.0,
+            impact_memory: 0.0,
+            dynamic_scale: 1.0,
             trails: [SoundTrail {
                 x: 0.5,
                 y: 1.0,
@@ -393,7 +410,13 @@ impl CinematicState {
         }
     }
 
-    fn mix(&mut self, grid: &mut [[f32; 3]; CELLS], mut audio: [f32; 13], cinema_x: bool) {
+    fn mix(
+        &mut self,
+        grid: &mut [[f32; 3]; CELLS],
+        mut audio: [f32; 13],
+        cinema_x: bool,
+        cinema_x2: bool,
+    ) {
         self.show_frame = self.show_frame.saturating_add(1);
         let target_gain = (0.62 / audio[0].max(0.025)).clamp(1.0, 8.0);
         self.audio_gain = self.audio_gain * 0.96 + target_gain * 0.04;
@@ -981,6 +1004,9 @@ impl CinematicState {
         if cinema_x {
             self.cinema_x_spatial_master(grid, audio);
         }
+        if cinema_x2 {
+            self.cinema_x2_immersion_master(grid, audio);
+        }
     }
 
     fn cinema_x_spatial_master(&mut self, grid: &mut [[f32; 3]; CELLS], audio: [f32; 13]) {
@@ -1098,6 +1124,157 @@ impl CinematicState {
             }
         }
     }
+
+    fn cinema_x2_immersion_master(&mut self, grid: &mut [[f32; 3]; CELLS], audio: [f32; 13]) {
+        let bass = ((audio[3] + audio[4] + audio[5]) / 3.0).powf(1.05);
+        let mid = ((audio[6] + audio[7]) * 0.5).powf(1.08);
+        let treble = ((audio[8] + audio[9] + audio[10]) / 3.0).powf(1.08);
+        let activity =
+            (audio[0] * 0.34 + bass * 0.24 + mid * 0.14 + treble * 0.10 + self.motion * 4.0 * 0.18)
+                .clamp(0.0, 1.0);
+        self.room_tension =
+            self.room_tension * 0.982 + (bass * 0.45 + mid * 0.35 + activity * 0.20) * 0.018;
+        self.silence_depth = self.silence_depth * 0.965 + (1.0 - activity).powf(2.0) * 0.035;
+
+        let impact_rise = (self.master_impact - self.impact_memory).max(0.0);
+        if impact_rise > 0.12
+            || (self.spatial_velocity.abs() > 0.075 && audio[12] > 0.10 && audio[0] > 0.12)
+        {
+            self.flyby_phase = 0.0;
+            self.flyby_energy =
+                (impact_rise * 1.25 + self.spatial_velocity.abs() * 1.8 + audio[12] * 0.32)
+                    .clamp(0.0, 1.0);
+            self.flyby_direction = if self.spatial_velocity.abs() > 0.025 {
+                self.spatial_velocity.signum()
+            } else if audio[2] >= audio[1] {
+                1.0
+            } else {
+                -1.0
+            };
+        }
+        self.impact_memory = self.master_impact;
+        self.flyby_phase = (self.flyby_phase + 0.028 + self.flyby_energy * 0.026).min(1.0);
+        self.flyby_energy *= 0.958;
+
+        // Light from the screen arrives at the far keyboard row first, then
+        // travels toward the viewer instead of changing every row at once.
+        for row in (1..GRID_Y).rev() {
+            for column in 0..GRID_X {
+                for channel in 0..3 {
+                    self.projection_field[row][column][channel] =
+                        self.projection_field[row][column][channel] * 0.46
+                            + self.projection_field[row - 1][column][channel] * 0.54;
+                }
+            }
+        }
+        for column in 0..GRID_X {
+            for channel in 0..3 {
+                self.projection_field[0][column][channel] =
+                    self.projection_field[0][column][channel] * 0.36 + grid[column][channel] * 0.64;
+            }
+        }
+
+        let mut average = 0.0f32;
+        for color in grid.iter() {
+            average += color[0] * 0.2126 + color[1] * 0.7152 + color[2] * 0.0722;
+        }
+        average /= CELLS as f32;
+        let desired_average = (0.105
+            + self.master_loudness * 0.11
+            + self.music_mix * 0.055
+            + self.action_mix * 0.085
+            + self.master_impact * 0.15)
+            .clamp(0.10, 0.48);
+        let scale_target = (desired_average / average.max(0.025)).clamp(0.42, 1.18);
+        self.dynamic_scale = self.dynamic_scale * 0.90 + scale_target * 0.10;
+
+        let flyby_x = if self.flyby_direction > 0.0 {
+            self.flyby_phase
+        } else {
+            1.0 - self.flyby_phase
+        };
+        let flyby_y = 0.12 + (self.flyby_phase * std::f32::consts::PI).sin().max(0.0) * 0.70;
+        let projection_mix =
+            (0.08 + self.motion * 2.4 + self.ambience_mix * 0.08 + self.action_mix * 0.16)
+                .clamp(0.08, 0.38);
+        let quiet_dimming = 1.0 - self.silence_depth.clamp(0.0, 1.0) * 0.34;
+        let tension_pulse = ((self.signature_phase * std::f32::consts::TAU).sin() * 0.5 + 0.5)
+            * self.room_tension
+            * (0.025 + self.ambience_mix * 0.045);
+        let impact_radius = (self.object_radius * 1.35).min(1.20);
+
+        for (cell, color) in grid.iter_mut().enumerate() {
+            let row = cell / GRID_X;
+            let column = cell % GRID_X;
+            let x = column as f32 / (GRID_X - 1) as f32;
+            let y = row as f32 / (GRID_Y - 1) as f32;
+            let delayed = self.projection_field[row][column];
+            let edge = ((x - 0.5).abs() * 2.0).powf(1.55);
+            let room_wrap = edge
+                * (0.25 + y * 0.75)
+                * self.surround_energy
+                * (0.08 + self.ambience_mix * 0.14 + self.action_mix * 0.18);
+            let flyby_distance = ((x - flyby_x).powi(2) + (y - flyby_y).powi(2)).sqrt();
+            let flyby_core = (1.0 - flyby_distance * 5.4).clamp(0.0, 1.0)
+                * self.flyby_energy
+                * (0.55 + audio[12] * 0.45);
+            let flyby_wake = (1.0 - (x - flyby_x).abs() * 2.4).clamp(0.0, 1.0)
+                * (1.0 - y)
+                * self.flyby_energy
+                * 0.20;
+            let object_distance =
+                ((x - self.object_x).powi(2) + (y - self.object_y).powi(2)).sqrt();
+            let room_impact = (1.0 - (object_distance - impact_radius).abs() * 8.5).clamp(0.0, 1.0)
+                * self.object_energy
+                * (0.36 + self.action_mix * 0.64);
+            let near_field = y.powf(2.8)
+                * self.lfe_pressure
+                * (0.06 + self.music_mix * 0.12 + self.action_mix * 0.20);
+            let height_reflection = (1.0 - y).powf(2.2)
+                * (0.25 + edge * 0.75)
+                * self.height_energy
+                * (0.05 + self.ambience_mix * 0.12 + self.music_mix * 0.10);
+            let center_calm = (1.0 - (x - 0.5).abs() * 3.0).clamp(0.0, 1.0)
+                * (1.0 - y * 0.65)
+                * self.dialogue_mix
+                * 0.05;
+
+            for channel in 0..3 {
+                let warm = if channel == 0 {
+                    1.0
+                } else if channel == 1 {
+                    0.24
+                } else {
+                    0.035
+                };
+                let cool = if channel == 2 {
+                    1.0
+                } else if channel == 1 {
+                    0.46
+                } else {
+                    0.08
+                };
+                let base = color[channel] * self.dynamic_scale * quiet_dimming;
+                let projected = base * (1.0 - projection_mix)
+                    + delayed[channel] * projection_mix * (0.86 + activity * 0.20);
+                let enhanced = projected
+                    + room_wrap * self.palette_accent[channel] * 0.42
+                    + flyby_core * self.palette_accent[channel] * 0.92
+                    + flyby_wake * cool
+                    + room_impact * self.palette_primary[channel] * 0.78
+                    + near_field * warm
+                    + height_reflection * cool
+                    + tension_pulse * self.palette_primary[channel]
+                    + center_calm * if channel == 1 { 0.30 } else { 0.12 };
+                let ceiling = (0.62
+                    + self.master_loudness * 0.12
+                    + self.master_impact * 0.26
+                    + flyby_core * 0.18)
+                    .clamp(0.64, 1.0);
+                color[channel] = enhanced.max(0.0).powf(1.06).min(ceiling);
+            }
+        }
+    }
 }
 
 fn usage() {
@@ -1113,6 +1290,7 @@ fn usage() {
            --saturation N     Saturation from 0.0 to 2.0 (default: 1.45)\n\
            --smoothing N      Previous-color weight, 0.0 to 0.95 (default: 0.42)\n\
            --cinema-x         Enable experimental spatial cinema master\n\
+           --cinema-x2        Enable deep-room immersion and true dynamic range\n\
            --no-audio         Disable system-audio impact response\n\
            --preview          Capture and print colors without changing lighting\n\
            --help             Show this help"
@@ -1129,6 +1307,7 @@ fn parse_args() -> Result<Config, String> {
         preview: false,
         audio: true,
         cinema_x: false,
+        cinema_x2: false,
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1163,6 +1342,10 @@ fn parse_args() -> Result<Config, String> {
             }
             "--preview" => config.preview = true,
             "--cinema-x" => config.cinema_x = true,
+            "--cinema-x2" => {
+                config.cinema_x = true;
+                config.cinema_x2 = true;
+            }
             "--no-audio" => config.audio = false,
             "--help" | "-h" => {
                 usage();
@@ -1273,6 +1456,7 @@ fn smooth(
     previous: &mut [[f32; 3]; CELLS],
     next: [[f32; 3]; CELLS],
     amount: f32,
+    lift_dark: bool,
 ) -> [[u8; 3]; CELLS] {
     let mut result = [[0u8; 3]; CELLS];
     for zone in 0..CELLS {
@@ -1282,7 +1466,7 @@ fn smooth(
             result[zone][channel] = (previous[zone][channel] * 255.0) as u8;
         }
         let peak = result[zone].iter().copied().max().unwrap_or(0);
-        if peak < 48 {
+        if lift_dark && peak < 48 {
             let lift = 48 - peak;
             result[zone][0] = result[zone][0].saturating_add(lift / 4);
             result[zone][1] = result[zone][1].saturating_add(lift / 2);
@@ -1323,7 +1507,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Some(DirectBridge::connect()?)
     };
-    if config.cinema_x {
+    if config.cinema_x2 {
+        println!("Cinema X2 immersion master: projection / fly-bys / deep room / dynamic range.");
+    } else if config.cinema_x {
         println!("Cinema X spatial master: front / center / surround / height / LFE.");
     }
     println!("Cinema fusion director: dialogue / ambience / music / action.");
@@ -1357,10 +1543,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ]
                     })
                     .unwrap_or([0.0; 13]);
-                cinematic.mix(&mut grid, audio, config.cinema_x);
+                cinematic.mix(&mut grid, audio, config.cinema_x, config.cinema_x2);
                 let reactive_smoothing =
                     (config.smoothing - cinematic.impact * 0.22).clamp(0.08, 0.95);
-                let colors = smooth(&mut previous, grid, reactive_smoothing);
+                let colors = smooth(&mut previous, grid, reactive_smoothing, !config.cinema_x2);
                 if let Some(ref mut bridge) = bridge {
                     if last_lighting.elapsed() >= lighting_time {
                         bridge.set_colors(&colors)?;
