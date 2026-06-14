@@ -1,0 +1,1166 @@
+use scrap::{Capturer, Display};
+use std::{
+    env,
+    io::{BufRead, BufReader, ErrorKind::WouldBlock, Write},
+    path::PathBuf,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateMutexW(
+        attributes: *mut std::ffi::c_void,
+        initial_owner: i32,
+        name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn GetLastError() -> u32;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+
+struct InstanceLock(*mut std::ffi::c_void);
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+fn ensure_single_instance() -> Result<InstanceLock, Box<dyn std::error::Error>> {
+    let name: Vec<u16> = "Local\\ScreenFX-Alienware-Cinema\0"
+        .encode_utf16()
+        .collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+    if handle.is_null() || unsafe { GetLastError() } == 183 {
+        return Err("ScreenFX is already running. Stop the existing instance first.".into());
+    }
+    Ok(InstanceLock(handle))
+}
+
+#[derive(Clone)]
+struct Config {
+    fps: u64,
+    lighting_fps: u64,
+    brightness: f32,
+    saturation: f32,
+    smoothing: f32,
+    preview: bool,
+    audio: bool,
+}
+const GRID_X: usize = 10;
+const GRID_Y: usize = 6;
+const CELLS: usize = GRID_X * GRID_Y;
+const TRAILS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct SoundTrail {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    life: f32,
+    color: [f32; 3],
+}
+
+struct DirectBridge {
+    child: Child,
+    input: ChildStdin,
+}
+
+impl DirectBridge {
+    fn connect() -> Result<Self, Box<dyn std::error::Error>> {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/IM", "AlienFXSubAgent.exe"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        thread::sleep(Duration::from_secs(2));
+        let exe = env::current_exe()?;
+        let bridge: PathBuf = exe
+            .parent()
+            .ok_or("Cannot locate ScreenFX folder")?
+            .join("direct")
+            .join("DarfonBridge.exe");
+        let mut child = Command::new(&bridge)
+            .current_dir(bridge.parent().ok_or("Cannot locate direct bridge folder")?)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("Cannot start {}: {e}", bridge.display()))?;
+        let input = child.stdin.take().ok_or("Cannot open AWCC bridge input")?;
+        let output = child
+            .stdout
+            .take()
+            .ok_or("Cannot open AWCC bridge output")?;
+        let mut ready = String::new();
+        BufReader::new(output).read_line(&mut ready)?;
+        if !ready.starts_with("READY ") {
+            return Err(format!(
+                "Direct lighting bridge did not become ready: {}",
+                ready.trim()
+            )
+            .into());
+        }
+        println!("{}", ready.trim());
+        Ok(Self { child, input })
+    }
+
+    fn set_colors(&mut self, colors: &[[u8; 3]; CELLS]) -> Result<(), Box<dyn std::error::Error>> {
+        writeln!(
+            self.input,
+            "{}",
+            colors
+                .iter()
+                .map(|color| format!("{:02X}{:02X}{:02X}", color[0], color[1], color[2]))
+                .collect::<Vec<_>>()
+                .join(",")
+        )?;
+        self.input.flush()?;
+        Ok(())
+    }
+}
+
+impl Drop for DirectBridge {
+    fn drop(&mut self) {
+        let _ = self.input.flush();
+        let _ = self.child.try_wait();
+    }
+}
+
+struct AudioLevels {
+    peak: AtomicU32,
+    left: AtomicU32,
+    right: AtomicU32,
+    bands: [AtomicU32; 8],
+    center: AtomicU32,
+    side: AtomicU32,
+}
+
+fn start_audio_meter() -> Option<(Child, Arc<AudioLevels>)> {
+    let exe = env::current_exe().ok()?;
+    let meter_path = exe.parent()?.join("audio").join("AudioMeter.exe");
+    let mut child = Command::new(meter_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let output = child.stdout.take()?;
+    let level = Arc::new(AudioLevels {
+        peak: AtomicU32::new(0),
+        left: AtomicU32::new(0),
+        right: AtomicU32::new(0),
+        bands: std::array::from_fn(|_| AtomicU32::new(0)),
+        center: AtomicU32::new(0),
+        side: AtomicU32::new(0),
+    });
+    let shared = Arc::clone(&level);
+    thread::spawn(move || {
+        let mut lines = BufReader::new(output).lines();
+        if !matches!(lines.next(), Some(Ok(line)) if line.starts_with("READY")) {
+            return;
+        }
+        for line in lines.map_while(Result::ok) {
+            let values: Vec<f32> = line
+                .split(',')
+                .filter_map(|value| value.parse().ok())
+                .collect();
+            if values.len() == 13 {
+                shared
+                    .peak
+                    .store(values[0].clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                shared
+                    .left
+                    .store(values[1].clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                shared
+                    .right
+                    .store(values[2].clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                for band in 0..8 {
+                    shared.bands[band].store(
+                        values[band + 3].clamp(0.0, 1.0).to_bits(),
+                        Ordering::Relaxed,
+                    );
+                }
+                shared
+                    .center
+                    .store(values[11].clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                shared
+                    .side
+                    .store(values[12].clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            }
+        }
+    });
+    Some((child, level))
+}
+
+struct CinematicState {
+    raw_previous: [[f32; 3]; CELLS],
+    audio_envelope: f32,
+    audio_floor: f32,
+    impact: f32,
+    motion: f32,
+    sustained: f32,
+    wave: f32,
+    wave_origin: f32,
+    scene_flash: f32,
+    cut_cooldown: u8,
+    motion_center: f32,
+    motion_direction: f32,
+    audio_gain: f32,
+    bass_pulse: f32,
+    treble_pulse: f32,
+    beat_clock: u32,
+    last_beat: u32,
+    beat_period: f32,
+    beat_confidence: f32,
+    beat_phase: f32,
+    beat_side: bool,
+    phrase_energy: f32,
+    drop_flash: f32,
+    section_energy: f32,
+    blackout: f32,
+    signature_phase: f32,
+    show_frame: u32,
+    drop_stage: u8,
+    palette_primary: [f32; 3],
+    palette_accent: [f32; 3],
+    master_loudness: f32,
+    master_impact: f32,
+    object_x: f32,
+    object_y: f32,
+    object_radius: f32,
+    object_energy: f32,
+    dialogue_mix: f32,
+    ambience_mix: f32,
+    music_mix: f32,
+    action_mix: f32,
+    trails: [SoundTrail; TRAILS],
+    trail_cursor: usize,
+}
+
+impl CinematicState {
+    fn new() -> Self {
+        Self {
+            raw_previous: [[0.0; 3]; CELLS],
+            audio_envelope: 0.0,
+            audio_floor: 0.0,
+            impact: 0.0,
+            motion: 0.0,
+            sustained: 0.0,
+            wave: 2.0,
+            wave_origin: 0.5,
+            scene_flash: 0.0,
+            cut_cooldown: 0,
+            motion_center: 0.5,
+            motion_direction: 0.0,
+            audio_gain: 2.0,
+            bass_pulse: 0.0,
+            treble_pulse: 0.0,
+            beat_clock: 0,
+            last_beat: 0,
+            beat_period: 29.0,
+            beat_confidence: 0.0,
+            beat_phase: 0.0,
+            beat_side: false,
+            phrase_energy: 0.0,
+            drop_flash: 0.0,
+            section_energy: 0.0,
+            blackout: 0.0,
+            signature_phase: 0.0,
+            show_frame: 0,
+            drop_stage: 0,
+            palette_primary: [0.15, 0.35, 0.85],
+            palette_accent: [0.95, 0.25, 0.08],
+            master_loudness: 0.0,
+            master_impact: 0.0,
+            object_x: 0.5,
+            object_y: 0.82,
+            object_radius: 2.0,
+            object_energy: 0.0,
+            dialogue_mix: 0.0,
+            ambience_mix: 1.0,
+            music_mix: 0.0,
+            action_mix: 0.0,
+            trails: [SoundTrail {
+                x: 0.5,
+                y: 1.0,
+                vx: 0.0,
+                vy: 0.0,
+                life: 0.0,
+                color: [0.0; 3],
+            }; TRAILS],
+            trail_cursor: 0,
+        }
+    }
+
+    fn mix(&mut self, grid: &mut [[f32; 3]; CELLS], mut audio: [f32; 13]) {
+        self.show_frame = self.show_frame.saturating_add(1);
+        let target_gain = (0.62 / audio[0].max(0.025)).clamp(1.0, 8.0);
+        self.audio_gain = self.audio_gain * 0.96 + target_gain * 0.04;
+        for value in &mut audio {
+            *value = ((*value * self.audio_gain - 0.012).max(0.0) * 1.35).clamp(0.0, 1.0);
+        }
+        let mut motion = 0.0;
+        let mut luminance = 0.0;
+        let mut motion_x = 0.0;
+        let mut palette_sum = [0.0f32; 3];
+        let mut palette_weight = 0.0f32;
+        let mut accent_candidate = [0.0f32; 3];
+        let mut accent_score = 0.0f32;
+        let mut strongest_delta = 0.0f32;
+        let mut impact_x = 0.5f32;
+        let mut impact_y = 0.82f32;
+        let previous_motion_center = self.motion_center;
+        for cell in 0..CELLS {
+            let mut cell_delta = 0.0f32;
+            for channel in 0..3 {
+                let delta = (grid[cell][channel] - self.raw_previous[cell][channel]).abs();
+                motion += delta;
+                motion_x += delta * (cell % GRID_X) as f32 / (GRID_X - 1) as f32;
+                cell_delta += delta;
+                self.raw_previous[cell][channel] = grid[cell][channel];
+            }
+            if cell_delta > strongest_delta {
+                strongest_delta = cell_delta;
+                impact_x = (cell % GRID_X) as f32 / (GRID_X - 1) as f32;
+                impact_y = (cell / GRID_X) as f32 / (GRID_Y - 1) as f32;
+            }
+            luminance += grid[cell][0] * 0.2126 + grid[cell][1] * 0.7152 + grid[cell][2] * 0.0722;
+            let max_channel = grid[cell].iter().copied().fold(0.0f32, f32::max);
+            let min_channel = grid[cell].iter().copied().fold(1.0f32, f32::min);
+            let chroma = max_channel - min_channel;
+            let weight = chroma.powf(1.4) * (0.25 + max_channel);
+            for channel in 0..3 {
+                palette_sum[channel] += grid[cell][channel] * weight;
+            }
+            palette_weight += weight;
+            let difference = (0..3)
+                .map(|channel| (grid[cell][channel] - self.palette_primary[channel]).abs())
+                .sum::<f32>();
+            let score = weight * (0.5 + difference);
+            if score > accent_score {
+                accent_score = score;
+                accent_candidate = grid[cell];
+            }
+        }
+        motion /= (CELLS * 3) as f32;
+        motion_x /= (motion * (CELLS * 3) as f32).max(0.001);
+        let visual_transient = (strongest_delta * 0.65).clamp(0.0, 1.0);
+        self.motion_center = self.motion_center * 0.72 + motion_x.clamp(0.0, 1.0) * 0.28;
+        self.motion_direction =
+            self.motion_direction * 0.70 + (self.motion_center - previous_motion_center) * 0.30;
+        luminance /= CELLS as f32;
+        self.motion = self.motion * 0.80 + motion * 0.20;
+        if palette_weight > 0.001 {
+            for channel in 0..3 {
+                let primary = palette_sum[channel] / palette_weight;
+                self.palette_primary[channel] =
+                    self.palette_primary[channel] * 0.90 + primary * 0.10;
+                self.palette_accent[channel] =
+                    self.palette_accent[channel] * 0.88 + accent_candidate[channel] * 0.12;
+            }
+        }
+
+        let peak = audio[0];
+        self.master_loudness = self.master_loudness * 0.97 + peak * 0.03;
+        self.audio_floor = self.audio_floor * 0.995 + peak * 0.005;
+        let onset = (peak - self.audio_envelope - 0.025).max(0.0);
+        self.audio_envelope = if peak > self.audio_envelope {
+            self.audio_envelope * 0.35 + peak * 0.65
+        } else {
+            self.audio_envelope * 0.92 + peak * 0.08
+        };
+        let new_impact = (onset * 7.0).clamp(0.0, 1.0);
+        self.master_impact = (self.master_impact * 0.64).max(new_impact);
+        if new_impact > 0.20 {
+            let stereo_x = if audio[1] + audio[2] > 0.01 {
+                (0.5 + (audio[2] - audio[1]) * 0.65).clamp(0.0, 1.0)
+            } else {
+                motion_x.clamp(0.0, 1.0)
+            };
+            let fusion = (0.28 + visual_transient * 0.62).clamp(0.0, 0.90);
+            self.wave = 0.0;
+            self.wave_origin = stereo_x * (1.0 - fusion) + impact_x * fusion;
+            self.object_x = self.wave_origin;
+            self.object_y = 0.82 * (1.0 - fusion) + impact_y * fusion;
+            self.object_radius = 0.0;
+            self.object_energy = new_impact * (0.45 + visual_transient * 0.75);
+        }
+        self.object_radius += 0.045;
+        self.object_energy *= 0.78;
+        self.wave += 0.042 + new_impact * 0.033;
+        self.impact = (self.impact * 0.72).max(new_impact);
+        self.sustained = self.sustained * 0.94 + peak * 0.06;
+        let bass_energy = ((audio[3] + audio[4] + audio[5]) / 3.0).powf(1.10);
+        let treble_energy = ((audio[8] + audio[9] + audio[10]) / 3.0).powf(1.15);
+        self.bass_pulse = (self.bass_pulse * 0.70).max(bass_energy);
+        self.treble_pulse = (self.treble_pulse * 0.55).max(treble_energy);
+        self.beat_clock = self.beat_clock.wrapping_add(1);
+        self.phrase_energy = self.phrase_energy * 0.985 + peak * 0.015;
+        self.section_energy = self.section_energy * 0.992
+            + (peak * 0.45 + bass_energy * 0.35 + treble_energy * 0.20) * 0.008;
+        let frames_since_beat = self.beat_clock.wrapping_sub(self.last_beat);
+        let beat_trigger =
+            bass_energy > 0.34 && bass_energy > self.bass_pulse * 0.88 && frames_since_beat > 12;
+        if beat_trigger {
+            if frames_since_beat < 45 {
+                let interval = frames_since_beat as f32;
+                let consistency = (1.0
+                    - (interval - self.beat_period).abs() / self.beat_period.max(1.0))
+                .clamp(0.0, 1.0);
+                self.beat_confidence = self.beat_confidence * 0.72 + consistency * 0.28;
+                self.beat_period = self.beat_period * 0.78 + interval * 0.22;
+            }
+            self.last_beat = self.beat_clock;
+            self.beat_side = !self.beat_side;
+            self.wave = 0.0;
+            self.wave_origin = if self.beat_side { 0.16 } else { 0.84 };
+            if self.phrase_energy < 0.20 && peak > 0.45 {
+                self.drop_flash = 1.0;
+                self.blackout = 1.0;
+                self.drop_stage = 6;
+            }
+            self.trails[self.trail_cursor] = SoundTrail {
+                x: if self.beat_side { 0.08 } else { 0.92 },
+                y: 1.0,
+                vx: if self.beat_side { 0.055 } else { -0.055 },
+                vy: -0.075,
+                life: 1.0,
+                color: [1.0, 0.18, 0.02],
+            };
+            self.trail_cursor = (self.trail_cursor + 1) % TRAILS;
+        }
+        if treble_energy > 0.42 && self.treble_pulse < treble_energy + 0.05 {
+            self.trails[self.trail_cursor] = SoundTrail {
+                x: if audio[1] > audio[2] { 0.95 } else { 0.05 },
+                y: 0.08,
+                vx: if audio[1] > audio[2] { -0.11 } else { 0.11 },
+                vy: 0.0,
+                life: 0.75,
+                color: [0.05, 0.55, 1.0],
+            };
+            self.trail_cursor = (self.trail_cursor + 1) % TRAILS;
+        }
+        for trail in &mut self.trails {
+            if trail.life > 0.0 {
+                trail.x += trail.vx;
+                trail.y += trail.vy;
+                trail.vx *= 0.985;
+                trail.vy *= 0.985;
+                trail.life *= 0.86;
+            }
+        }
+        self.beat_phase = if self.beat_period > 1.0 {
+            (frames_since_beat as f32 / self.beat_period).min(1.0)
+        } else {
+            1.0
+        };
+        self.drop_flash *= 0.68;
+        self.blackout *= 0.42;
+        if self.drop_stage > 0 {
+            self.drop_stage -= 1;
+        }
+        self.signature_phase = (self.signature_phase + 0.012 + self.section_energy * 0.015) % 1.0;
+        if self.cut_cooldown > 0 {
+            self.cut_cooldown -= 1;
+        } else if motion > 0.13 {
+            self.scene_flash = (motion * 2.2).clamp(0.0, 0.45);
+            self.cut_cooldown = 10;
+        }
+        self.scene_flash *= 0.68;
+
+        // A cinema mix is selective: dialogue, ambience, music, and action
+        // each conduct a different subset of the lighting orchestra.
+        let dialogue_score = audio[11].powf(0.9)
+            * (1.0 - audio[12] * 0.78)
+            * (1.0 - bass_energy * 0.62)
+            * (1.0 - new_impact * 0.82)
+            * (1.0 - (self.motion * 5.0).clamp(0.0, 0.72));
+        let ambience_score = 0.10
+            + (audio[12] * 0.82 + self.sustained * 0.18)
+                * (1.0 - new_impact * 0.68)
+                * (1.0 - self.beat_confidence * 0.32);
+        let music_score = (self.beat_confidence * 0.58
+            + bass_energy * 0.32
+            + treble_energy * 0.18
+            + self.section_energy * 0.30)
+            * (0.38 + peak * 0.62);
+        let action_score = (new_impact * (0.62 + visual_transient * 0.58)
+            + (self.motion * 5.5).clamp(0.0, 1.0) * 0.30
+            + self.scene_flash * 0.72)
+            .clamp(0.0, 1.4);
+        let mode_total = (dialogue_score + ambience_score + music_score + action_score).max(0.001);
+        let dialogue_target = dialogue_score / mode_total;
+        let ambience_target = ambience_score / mode_total;
+        let music_target = music_score / mode_total;
+        let action_target = action_score / mode_total;
+        self.dialogue_mix = self.dialogue_mix * 0.86 + dialogue_target * 0.14;
+        self.ambience_mix = self.ambience_mix * 0.88 + ambience_target * 0.12;
+        self.music_mix = self.music_mix * 0.84 + music_target * 0.16;
+        self.action_mix = if action_target > self.action_mix {
+            self.action_mix * 0.52 + action_target * 0.48
+        } else {
+            self.action_mix * 0.78 + action_target * 0.22
+        };
+
+        let sound_energy = ((self.audio_envelope - self.audio_floor * 0.35) * 1.4).clamp(0.0, 1.0);
+        let scene_energy = (self.motion * 7.0).clamp(0.0, 1.0);
+        let adaptive = 0.72 + luminance * 0.20 + sound_energy * 0.26 + scene_energy * 0.16;
+        let dialogue_mode = self.dialogue_mix;
+        let ambience_mode = self.ambience_mix;
+        let music_mode = self.music_mix;
+        let action_mode = self.action_mix;
+        for (cell, color) in grid.iter_mut().enumerate() {
+            let row = cell / GRID_X;
+            let column = cell % GRID_X;
+            let impact_weight = 0.35 + row as f32 / (GRID_Y - 1) as f32 * 0.65;
+            let x = column as f32 / (GRID_X - 1) as f32;
+            let y = row as f32 / (GRID_Y - 1) as f32;
+            let distance = ((x - self.wave_origin).powi(2) + (1.0 - y).powi(2)).sqrt();
+            let wave = (1.0 - (distance - self.wave).abs() * 5.0).clamp(0.0, 1.0)
+                * self.impact
+                * (0.22 + action_mode * 0.90 + music_mode * 0.20);
+            let music_breathe = self.sustained
+                * (0.35 + y * 0.65)
+                * 0.20
+                * (music_mode * 0.82 + ambience_mode * 0.24);
+            let band_position = x * 7.0;
+            let band_left = band_position.floor() as usize;
+            let band_right = (band_left + 1).min(7);
+            let band_blend = band_position - band_left as f32;
+            let spectral =
+                audio[band_left + 3] * (1.0 - band_blend) + audio[band_right + 3] * band_blend;
+            let frequency_height = 1.0 - band_position / 7.0;
+            let spectral_shape = (1.0 - (y - frequency_height).abs() * 2.6).clamp(0.0, 1.0);
+            let spectral_energy = spectral.powf(1.05)
+                * spectral_shape
+                * 0.62
+                * (music_mode * 0.92 + action_mode * 0.34);
+            let bass_roll =
+                self.bass_pulse * y.powf(1.65) * 0.58 * (music_mode * 0.52 + action_mode * 0.96);
+            let treble_glint = self.treble_pulse
+                * (1.0 - y).powf(2.0)
+                * (0.35 + (((column * 7 + row * 3) % 10) as f32 / 10.0) * 0.65)
+                * 0.42
+                * (music_mode * 0.62 + action_mode * 0.82 + ambience_mode * 0.12);
+            let rhythmic_sweep_center = if self.beat_side {
+                self.beat_phase
+            } else {
+                1.0 - self.beat_phase
+            };
+            let rhythmic_sweep = (1.0 - (x - rhythmic_sweep_center).abs() * 5.0).clamp(0.0, 1.0)
+                * self.beat_confidence
+                * bass_energy
+                * 0.48
+                * music_mode;
+            let phrase_lift = self.phrase_energy * (0.35 + y * 0.65) * 0.16 * music_mode;
+            let music_presence = audio[0].max(bass_energy).max(treble_energy);
+            let radial_distance = ((x - 0.5).powi(2) + (y - 0.58).powi(2)).sqrt();
+            let ring_position = self.beat_phase * 0.82;
+            let bass_ring = (1.0 - (radial_distance - ring_position).abs() * 6.5).clamp(0.0, 1.0)
+                * self.bass_pulse
+                * (music_mode * 0.62 + action_mode * 0.82);
+            let full_sweep = (1.0 - (x - rhythmic_sweep_center).abs() * 3.0).clamp(0.0, 1.0)
+                * bass_energy
+                * (0.35 + self.beat_confidence * 0.65)
+                * music_mode;
+            let spectrum_column = audio[((x * 7.0).round() as usize).min(7) + 3];
+            let spectrum_rise = if y > 1.0 - spectrum_column {
+                spectrum_column * 0.72 * music_mode
+            } else {
+                0.0
+            };
+            let stereo_bias = (audio[2] - audio[1]).clamp(-1.0, 1.0);
+            let stereo_wash = if stereo_bias >= 0.0 {
+                x * stereo_bias
+            } else {
+                (1.0 - x) * -stereo_bias
+            } * music_presence
+                * 0.52
+                * (ambience_mode * 0.78 + music_mode * 0.62 + action_mode * 0.24);
+            let calm_mode = (1.0 - self.section_energy * 3.0).clamp(0.0, 1.0);
+            let rhythm_mode = (1.0 - (self.section_energy - 0.42).abs() * 4.0).clamp(0.0, 1.0);
+            let drop_mode = ((self.section_energy - 0.48) * 3.0).clamp(0.0, 1.0);
+            let mirrored_position = (self.signature_phase * 2.0 - 1.0).abs();
+            let mirrored_wave = (1.0 - ((x - 0.5).abs() * 2.0 - mirrored_position).abs() * 5.0)
+                .clamp(0.0, 1.0)
+                * drop_mode
+                * (0.35 + bass_energy * 0.65)
+                * music_mode;
+            let horizon = (1.0 - (y - (1.0 - self.signature_phase)).abs() * 5.0).clamp(0.0, 1.0)
+                * rhythm_mode
+                * (0.25 + treble_energy * 0.75)
+                * (music_mode * 0.82 + ambience_mode * 0.16);
+            let laser_a = (1.0 - (y - x).abs() * 9.0).clamp(0.0, 1.0);
+            let laser_b = (1.0 - (y - (1.0 - x)).abs() * 9.0).clamp(0.0, 1.0);
+            let crossing_lasers = (laser_a + laser_b).min(1.0)
+                * drop_mode
+                * (0.30 + self.beat_confidence * 0.70)
+                * (self.signature_phase * std::f32::consts::TAU).sin().abs()
+                * (music_mode * 0.70 + action_mode * 0.55);
+            let cascade_row =
+                ((self.beat_clock / 4) as usize % GRID_Y) as f32 / (GRID_Y - 1) as f32;
+            let row_cascade = (1.0 - (y - cascade_row).abs() * 7.5).clamp(0.0, 1.0)
+                * rhythm_mode
+                * bass_energy
+                * music_mode;
+            let curtain_edge = (self.signature_phase * 2.0 - 1.0).abs();
+            let energy_curtain = (1.0 - ((x - 0.5).abs() * 2.0 - curtain_edge).abs() * 6.0)
+                .clamp(0.0, 1.0)
+                * drop_mode
+                * music_presence
+                * (music_mode * 0.78 + action_mode * 0.42);
+            let calm_breathe = (self.signature_phase * std::f32::consts::TAU)
+                .sin()
+                .mul_add(0.5, 0.5)
+                * calm_mode
+                * 0.16
+                * (ambience_mode * 0.72 + dialogue_mode * 0.12);
+            let staged_blackout = if self.drop_stage >= 3 { 0.10 } else { 1.0 };
+            let staged_release = if self.drop_stage > 0 && self.drop_stage < 3 {
+                0.82
+            } else {
+                0.0
+            };
+            let intro_progress = (self.show_frame as f32 / 90.0).clamp(0.0, 1.0);
+            let intro_scan =
+                (1.0 - (x - intro_progress).abs() * 5.0).clamp(0.0, 1.0) * (1.0 - intro_progress);
+            let intro_reveal = if intro_progress < 1.0 {
+                if x <= intro_progress {
+                    0.42 + intro_progress * 0.58
+                } else {
+                    0.05
+                }
+            } else {
+                1.0
+            };
+            let show_presence = music_presence * (music_mode * 0.84 + action_mode * 0.38);
+            let base_scale = (1.0 - show_presence * 0.46)
+                * (1.0 - self.blackout * 0.82)
+                * staged_blackout
+                * intro_reveal;
+            let peripheral = ((x - 0.5).abs() * 2.0).powf(1.4) * 0.16 + y * 0.06;
+            let trail_center =
+                (self.motion_center - self.motion_direction.signum() * 0.18).clamp(0.0, 1.0);
+            let motion_trail = (1.0 - (x - trail_center).abs() * 4.0).clamp(0.0, 1.0)
+                * scene_energy
+                * self.motion_direction.abs().min(0.25)
+                * 1.8
+                * action_mode;
+            let center_bloom = (1.0 - ((x - 0.5).powi(2) + (y - 0.65).powi(2)).sqrt() * 2.1)
+                .clamp(0.0, 1.0)
+                * self.impact
+                * 0.10
+                * action_mode;
+            let mut sound_trail = [0.0f32; 3];
+            for trail in &self.trails {
+                let trail_distance = ((x - trail.x).powi(2) + (y - trail.y).powi(2)).sqrt();
+                let trail_glow = (1.0 - trail_distance * 5.5).clamp(0.0, 1.0)
+                    * trail.life
+                    * (music_mode * 0.72 + action_mode * 0.58);
+                for channel in 0..3 {
+                    sound_trail[channel] += trail.color[channel] * trail_glow;
+                }
+            }
+            for channel in 0..3 {
+                let scene_tint = (if channel == 2 {
+                    self.scene_flash * 0.75
+                } else {
+                    self.scene_flash * 0.45
+                }) * action_mode;
+                let palette_laser = crossing_lasers * self.palette_accent[channel] * 1.15;
+                let palette_curtain = energy_curtain * self.palette_primary[channel] * 1.05;
+                let palette_drop = staged_release
+                    * self.palette_accent[channel]
+                    * 1.20
+                    * (music_mode + action_mode);
+                color[channel] = (color[channel] * (adaptive + peripheral) * base_scale
+                    + wave
+                        * impact_weight
+                        * if channel == 0 {
+                            0.58
+                        } else if channel == 1 {
+                            0.38
+                        } else {
+                            0.24
+                        }
+                    + music_breathe
+                    + bass_roll
+                        * if channel == 0 {
+                            1.0
+                        } else if channel == 1 {
+                            0.38
+                        } else {
+                            0.05
+                        }
+                    + spectral_energy
+                        * if channel == 2 {
+                            1.0
+                        } else if channel == 1 {
+                            0.78
+                        } else {
+                            0.20
+                        }
+                    + treble_glint
+                        * if channel == 2 {
+                            1.0
+                        } else if channel == 1 {
+                            0.72
+                        } else {
+                            0.10
+                        }
+                    + rhythmic_sweep
+                        * if channel == 0 {
+                            0.85
+                        } else if channel == 1 {
+                            0.42
+                        } else {
+                            0.18
+                        }
+                    + phrase_lift
+                    + self.drop_flash
+                        * (music_mode + action_mode)
+                        * if channel == 2 { 0.52 } else { 0.28 }
+                    + bass_ring
+                        * if channel == 0 {
+                            0.90
+                        } else if channel == 1 {
+                            0.24
+                        } else {
+                            0.04
+                        }
+                    + full_sweep
+                        * if channel == 2 {
+                            0.80
+                        } else if channel == 1 {
+                            0.48
+                        } else {
+                            0.16
+                        }
+                    + spectrum_rise
+                        * if channel == 2 {
+                            0.70
+                        } else if channel == 1 {
+                            0.46
+                        } else {
+                            0.18
+                        }
+                    + stereo_wash
+                        * if channel == 2 {
+                            0.58
+                        } else if channel == 1 {
+                            0.38
+                        } else {
+                            0.14
+                        }
+                    + mirrored_wave
+                        * if channel == 0 {
+                            0.85
+                        } else if channel == 2 {
+                            0.72
+                        } else {
+                            0.35
+                        }
+                    + horizon
+                        * if channel == 2 {
+                            0.72
+                        } else if channel == 1 {
+                            0.55
+                        } else {
+                            0.18
+                        }
+                    + crossing_lasers
+                        * if channel == 2 {
+                            0.96
+                        } else if channel == 1 {
+                            0.38
+                        } else {
+                            0.12
+                        }
+                    + row_cascade
+                        * if channel == 0 {
+                            0.82
+                        } else if channel == 1 {
+                            0.46
+                        } else {
+                            0.12
+                        }
+                    + energy_curtain
+                        * if channel == 0 {
+                            0.74
+                        } else if channel == 2 {
+                            0.88
+                        } else {
+                            0.34
+                        }
+                    + palette_laser
+                    + palette_curtain
+                    + palette_drop
+                    + calm_breathe
+                    + intro_scan
+                        * if channel == 2 {
+                            0.95
+                        } else if channel == 1 {
+                            0.48
+                        } else {
+                            0.12
+                        }
+                    + staged_release
+                        * if channel == 0 {
+                            0.78
+                        } else if channel == 2 {
+                            0.88
+                        } else {
+                            0.42
+                        }
+                    + motion_trail
+                    + center_bloom
+                    + sound_trail[channel] * 0.55
+                    + scene_tint)
+                    .clamp(0.0, 1.0);
+            }
+        }
+
+        // Final spatial-lighting master: preserve black level, protect color,
+        // and reserve peak brightness for true impacts.
+        for (cell, color) in grid.iter_mut().enumerate() {
+            let x = (cell % GRID_X) as f32 / (GRID_X - 1) as f32;
+            let y = (cell / GRID_X) as f32 / (GRID_Y - 1) as f32;
+            let max_channel = color.iter().copied().fold(0.0f32, f32::max);
+            let min_channel = color.iter().copied().fold(1.0f32, f32::min);
+            let chroma = max_channel - min_channel;
+            let spatial_audio = if audio[1] + audio[2] > 0.01 {
+                let side = audio[2] / (audio[1] + audio[2]);
+                (1.0 - (x - side).abs() * 2.2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let floor = 0.025 + self.master_loudness * 0.025;
+            let contrast = 1.18 + self.master_impact * 0.32;
+            let impact_ceiling = 0.72 + self.master_impact * 0.28;
+            let depth = 0.92 + y * 0.08;
+            let object_distance =
+                ((x - self.object_x).powi(2) + (y - self.object_y).powi(2)).sqrt();
+            let object_shell = (1.0 - (object_distance - self.object_radius).abs() * 8.0)
+                .clamp(0.0, 1.0)
+                * self.object_energy;
+            let center_focus = (1.0 - (x - 0.5).abs() * 3.2).clamp(0.0, 1.0)
+                * (1.0 - y * 0.55)
+                * audio[11]
+                * (0.40 + dialogue_mode * 1.20);
+            let surround_field = ((x - 0.5).abs() * 2.0).powf(1.35)
+                * (0.35 + y * 0.65)
+                * audio[12]
+                * (0.30 + ambience_mode * 1.30 + action_mode * 0.42);
+            let lfe_floor = ((audio[3] + audio[4]) * 0.5).powf(1.15)
+                * y.powf(2.2)
+                * (0.22 + music_mode * 0.62 + action_mode * 1.05);
+            for channel in 0..3 {
+                let saturated = color[channel] + (color[channel] - min_channel) * chroma * 0.22;
+                let mastered = ((saturated - floor).max(0.0) * contrast
+                    + spatial_audio
+                        * self.master_impact
+                        * self.palette_accent[channel]
+                        * 0.22
+                        * action_mode
+                    + object_shell * self.palette_primary[channel] * 0.34 * (0.35 + action_mode))
+                    + center_focus
+                        * if channel == 1 {
+                            0.28
+                        } else if channel == 2 {
+                            0.18
+                        } else {
+                            0.10
+                        }
+                    + surround_field * self.palette_accent[channel] * 0.34
+                    + lfe_floor * (if channel == 0 { 0.32 } else { 0.06 }) * depth;
+                color[channel] = mastered.clamp(0.0, impact_ceiling);
+            }
+        }
+    }
+}
+
+fn usage() {
+    println!(
+        "ScreenFX - native screen-reactive Alienware keyboard RGB\n\
+         \n\
+         Usage: screenfx.exe [options]\n\
+         \n\
+         Options:\n\
+           --fps N            Lighting updates per second (default: 20)\n\
+           --lighting-fps N   Adaptive keyboard writes per second (default: 20, max: 36)\n\
+           --brightness N     Brightness from 0.0 to 2.0 (default: 0.95)\n\
+           --saturation N     Saturation from 0.0 to 2.0 (default: 1.45)\n\
+           --smoothing N      Previous-color weight, 0.0 to 0.95 (default: 0.42)\n\
+           --no-audio         Disable system-audio impact response\n\
+           --preview          Capture and print colors without changing lighting\n\
+           --help             Show this help"
+    );
+}
+
+fn parse_args() -> Result<Config, String> {
+    let mut config = Config {
+        fps: 20,
+        lighting_fps: 20,
+        brightness: 0.95,
+        saturation: 1.45,
+        smoothing: 0.42,
+        preview: false,
+        audio: true,
+    };
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let value = |args: &mut std::iter::Skip<std::env::Args>, name: &str| {
+            args.next().ok_or_else(|| format!("{name} needs a value"))
+        };
+        match arg.as_str() {
+            "--fps" => {
+                config.fps = value(&mut args, "--fps")?
+                    .parse()
+                    .map_err(|_| "invalid fps")?
+            }
+            "--lighting-fps" => {
+                config.lighting_fps = value(&mut args, "--lighting-fps")?
+                    .parse()
+                    .map_err(|_| "invalid lighting fps")?
+            }
+            "--brightness" => {
+                config.brightness = value(&mut args, "--brightness")?
+                    .parse()
+                    .map_err(|_| "invalid brightness")?
+            }
+            "--saturation" => {
+                config.saturation = value(&mut args, "--saturation")?
+                    .parse()
+                    .map_err(|_| "invalid saturation")?
+            }
+            "--smoothing" => {
+                config.smoothing = value(&mut args, "--smoothing")?
+                    .parse()
+                    .map_err(|_| "invalid smoothing")?
+            }
+            "--preview" => config.preview = true,
+            "--no-audio" => config.audio = false,
+            "--help" | "-h" => {
+                usage();
+                std::process::exit(0);
+            }
+            _ => return Err(format!("unknown option: {arg}")),
+        }
+    }
+    config.fps = config.fps.clamp(1, 60);
+    config.lighting_fps = config.lighting_fps.clamp(1, 36);
+    config.brightness = config.brightness.clamp(0.0, 2.0);
+    config.saturation = config.saturation.clamp(0.0, 2.0);
+    config.smoothing = config.smoothing.clamp(0.0, 0.95);
+    Ok(config)
+}
+
+fn ambient_grid(frame: &[u8], width: usize, height: usize, config: &Config) -> [[f32; 3]; CELLS] {
+    let pitch = frame.len() / height;
+    let step_x = (width / 96).max(1);
+    let step_y = (height / 54).max(1);
+    let mut bins = [[0.0f64; 4]; CELLS];
+    let mut full_frame_bins = [[0.0f64; 4]; CELLS];
+    let mut column_ambient = [[0.0f64; 4]; GRID_X];
+    for y in (0..height).step_by(step_y) {
+        for x in (0..width).step_by(step_x) {
+            let i = y * pitch + x * 4;
+            let b = frame[i] as f64 / 255.0;
+            let g = frame[i + 1] as f64 / 255.0;
+            let r = frame[i + 2] as f64 / 255.0;
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            let chroma = max - min;
+            let saturation = if max > 0.001 { chroma / max } else { 0.0 };
+            let weight = 0.15 + saturation.powf(1.3) * 1.8 + max * 0.4;
+            let cell_x = (x * GRID_X / width).min(GRID_X - 1);
+            let normalized_y = y as f64 / height as f64;
+            let global_weight = weight * (0.10 + max * chroma * 0.30);
+            column_ambient[cell_x][0] += r * global_weight;
+            column_ambient[cell_x][1] += g * global_weight;
+            column_ambient[cell_x][2] += b * global_weight;
+            column_ambient[cell_x][3] += global_weight;
+
+            // Keep a restrained full-frame layer so explosions, flashes, and
+            // moving objects anywhere on screen can steer the cinema director.
+            let full_cell_y = (y * GRID_Y / height).min(GRID_Y - 1);
+            let full_cell = full_cell_y * GRID_X + cell_x;
+            let full_weight = weight * (0.28 + max * 0.24);
+            full_frame_bins[full_cell][0] += r * full_weight;
+            full_frame_bins[full_cell][1] += g * full_weight;
+            full_frame_bins[full_cell][2] += b * full_weight;
+            full_frame_bins[full_cell][3] += full_weight;
+
+            // Project the lower 58% of the display downward onto the keyboard.
+            if normalized_y >= 0.42 {
+                let projected = ((normalized_y - 0.42) / 0.58).clamp(0.0, 0.999);
+                let cell_y = (projected * GRID_Y as f64) as usize;
+                let cell = cell_y * GRID_X + cell_x;
+                let edge_weight = weight * (0.65 + projected.powf(2.0) * 1.75);
+                bins[cell][0] += r * edge_weight;
+                bins[cell][1] += g * edge_weight;
+                bins[cell][2] += b * edge_weight;
+                bins[cell][3] += edge_weight;
+            }
+        }
+    }
+    let mut result = [[0.0f32; 3]; CELLS];
+    for cell in 0..CELLS {
+        let column = cell % GRID_X;
+        let ambient = if column_ambient[column][3] > 0.0 {
+            [
+                (column_ambient[column][0] / column_ambient[column][3]) as f32,
+                (column_ambient[column][1] / column_ambient[column][3]) as f32,
+                (column_ambient[column][2] / column_ambient[column][3]) as f32,
+            ]
+        } else {
+            [0.0; 3]
+        };
+        let full_frame = if full_frame_bins[cell][3] > 0.0 {
+            [
+                (full_frame_bins[cell][0] / full_frame_bins[cell][3]) as f32,
+                (full_frame_bins[cell][1] / full_frame_bins[cell][3]) as f32,
+                (full_frame_bins[cell][2] / full_frame_bins[cell][3]) as f32,
+            ]
+        } else {
+            ambient
+        };
+        if bins[cell][3] > 0.0 {
+            for channel in 0..3 {
+                let edge = (bins[cell][channel] / bins[cell][3]) as f32;
+                result[cell][channel] =
+                    edge * 0.72 + full_frame[channel] * 0.18 + ambient[channel] * 0.10;
+            }
+        } else {
+            for channel in 0..3 {
+                result[cell][channel] = full_frame[channel] * 0.72 + ambient[channel] * 0.28;
+            }
+        }
+        let gray = result[cell][0] * 0.2126 + result[cell][1] * 0.7152 + result[cell][2] * 0.0722;
+        for channel in &mut result[cell] {
+            *channel = (gray + (*channel - gray) * config.saturation) * config.brightness;
+            *channel = channel.clamp(0.0, 1.0).powf(0.82);
+        }
+    }
+    result
+}
+
+fn smooth(
+    previous: &mut [[f32; 3]; CELLS],
+    next: [[f32; 3]; CELLS],
+    amount: f32,
+) -> [[u8; 3]; CELLS] {
+    let mut result = [[0u8; 3]; CELLS];
+    for zone in 0..CELLS {
+        for channel in 0..3 {
+            previous[zone][channel] =
+                previous[zone][channel] * amount + next[zone][channel] * (1.0 - amount);
+            result[zone][channel] = (previous[zone][channel] * 255.0) as u8;
+        }
+        let peak = result[zone].iter().copied().max().unwrap_or(0);
+        if peak < 48 {
+            let lift = 48 - peak;
+            result[zone][0] = result[zone][0].saturating_add(lift / 4);
+            result[zone][1] = result[zone][1].saturating_add(lift / 2);
+            result[zone][2] = result[zone][2].saturating_add(lift);
+        }
+    }
+    result
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _instance_lock = ensure_single_instance()?;
+    let config = parse_args().map_err(|e| format!("{e}\nRun with --help for usage."))?;
+    let display = Display::primary()?;
+    let width = display.width();
+    let height = display.height();
+    let mut capturer = Capturer::new(display)?;
+    let frame_time = Duration::from_micros(1_000_000 / config.fps);
+    let lighting_time = Duration::from_micros(1_000_000 / config.lighting_fps);
+    let mut last_lighting = Instant::now() - lighting_time;
+    let mut previous = [[0.0f32; 3]; CELLS];
+    let mut cinematic = CinematicState::new();
+    let mut _audio_process = None;
+    let audio_level = if config.audio {
+        if let Some((child, level)) = start_audio_meter() {
+            _audio_process = Some(child);
+            println!("Audio impact response: enabled.");
+            Some(level)
+        } else {
+            eprintln!("Audio impact response unavailable; continuing with scene intensity.");
+            None
+        }
+    } else {
+        None
+    };
+    let mut bridge = if config.preview {
+        println!("Preview mode: lighting will not be changed.");
+        None
+    } else {
+        Some(DirectBridge::connect()?)
+    };
+    println!("Cinema fusion director: dialogue / ambience / music / action.");
+    println!(
+        "ScreenFX: capturing {width}x{height} at {} FPS; keyboard at {} FPS. Press Ctrl+C to stop.",
+        config.fps, config.lighting_fps
+    );
+
+    loop {
+        let started = Instant::now();
+        match capturer.frame() {
+            Ok(frame) => {
+                let mut grid = ambient_grid(&frame, width, height, &config);
+                let audio = audio_level
+                    .as_ref()
+                    .map(|level| {
+                        [
+                            f32::from_bits(level.peak.load(Ordering::Relaxed)),
+                            f32::from_bits(level.left.load(Ordering::Relaxed)),
+                            f32::from_bits(level.right.load(Ordering::Relaxed)),
+                            f32::from_bits(level.bands[0].load(Ordering::Relaxed)),
+                            f32::from_bits(level.bands[1].load(Ordering::Relaxed)),
+                            f32::from_bits(level.bands[2].load(Ordering::Relaxed)),
+                            f32::from_bits(level.bands[3].load(Ordering::Relaxed)),
+                            f32::from_bits(level.bands[4].load(Ordering::Relaxed)),
+                            f32::from_bits(level.bands[5].load(Ordering::Relaxed)),
+                            f32::from_bits(level.bands[6].load(Ordering::Relaxed)),
+                            f32::from_bits(level.bands[7].load(Ordering::Relaxed)),
+                            f32::from_bits(level.center.load(Ordering::Relaxed)),
+                            f32::from_bits(level.side.load(Ordering::Relaxed)),
+                        ]
+                    })
+                    .unwrap_or([0.0; 13]);
+                cinematic.mix(&mut grid, audio);
+                let reactive_smoothing =
+                    (config.smoothing - cinematic.impact * 0.22).clamp(0.08, 0.95);
+                let colors = smooth(&mut previous, grid, reactive_smoothing);
+                if let Some(ref mut bridge) = bridge {
+                    if last_lighting.elapsed() >= lighting_time {
+                        bridge.set_colors(&colors)?;
+                        last_lighting = Instant::now();
+                    }
+                } else {
+                    print!(
+                        "\rZones {}",
+                        colors
+                            .iter()
+                            .map(|c| format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2]))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    );
+                }
+            }
+            Err(error) if error.kind() == WouldBlock => {}
+            Err(error) => return Err(error.into()),
+        }
+        thread::sleep(frame_time.saturating_sub(started.elapsed()));
+    }
+}
