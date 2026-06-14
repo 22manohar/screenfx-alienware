@@ -31,7 +31,9 @@ structure intact, then run:
 - `Stop ScreenFX.cmd`: stop ScreenFX and restart Alienware Command Center FX
 
 ScreenFX temporarily stops `AlienFXSubAgent.exe` while running because AWCC and
-direct hardware control cannot safely own the keyboard at the same time.
+direct hardware control cannot safely own the keyboard at the same time. A
+native ownership guard prevents Dell TechHub from silently relaunching AWCC's
+lighting processes and taking the keyboard back while ScreenFX is active.
 
 ## Build
 

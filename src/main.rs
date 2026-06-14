@@ -19,8 +19,27 @@ unsafe extern "system" {
         initial_owner: i32,
         name: *const u16,
     ) -> *mut std::ffi::c_void;
+    fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> *mut std::ffi::c_void;
+    fn Process32FirstW(snapshot: *mut std::ffi::c_void, entry: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(snapshot: *mut std::ffi::c_void, entry: *mut ProcessEntry32W) -> i32;
+    fn OpenProcess(access: u32, inherit_handle: i32, process_id: u32) -> *mut std::ffi::c_void;
+    fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
     fn GetLastError() -> u32;
     fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+
+#[repr(C)]
+struct ProcessEntry32W {
+    size: u32,
+    usage: u32,
+    process_id: u32,
+    default_heap_id: usize,
+    module_id: u32,
+    threads: u32,
+    parent_process_id: u32,
+    base_priority: i32,
+    flags: u32,
+    executable: [u16; 260],
 }
 
 struct InstanceLock(*mut std::ffi::c_void);
@@ -42,6 +61,63 @@ fn ensure_single_instance() -> Result<InstanceLock, Box<dyn std::error::Error>> 
         return Err("ScreenFX is already running. Stop the existing instance first.".into());
     }
     Ok(InstanceLock(handle))
+}
+
+fn terminate_awcc_lighting_processes() -> usize {
+    const TH32CS_SNAPPROCESS: u32 = 0x00000002;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    let mut terminated = 0;
+
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot.is_null() || snapshot as isize == -1 {
+            return 0;
+        }
+
+        let mut entry: ProcessEntry32W = std::mem::zeroed();
+        entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        let mut found = Process32FirstW(snapshot, &mut entry) != 0;
+        while found {
+            let end = entry
+                .executable
+                .iter()
+                .position(|character| *character == 0)
+                .unwrap_or(entry.executable.len());
+            let executable = String::from_utf16_lossy(&entry.executable[..end]);
+            if executable.eq_ignore_ascii_case("AlienFXSubAgent.exe")
+                || executable.eq_ignore_ascii_case("FxDisplayService.exe")
+            {
+                let process = OpenProcess(PROCESS_TERMINATE, 0, entry.process_id);
+                if !process.is_null() {
+                    if TerminateProcess(process, 0) != 0 {
+                        terminated += 1;
+                    }
+                    CloseHandle(process);
+                }
+            }
+            found = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+
+    terminated
+}
+
+fn start_awcc_ownership_guard() {
+    terminate_awcc_lighting_processes();
+    thread::spawn(|| {
+        let mut reported_conflict = false;
+        loop {
+            let terminated = terminate_awcc_lighting_processes();
+            if terminated > 0 && !reported_conflict {
+                eprintln!(
+                    "AWCC lighting process tried to reclaim the keyboard; ScreenFX kept control."
+                );
+                reported_conflict = true;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    });
 }
 
 #[derive(Clone)]
@@ -76,11 +152,7 @@ struct DirectBridge {
 
 impl DirectBridge {
     fn connect() -> Result<Self, Box<dyn std::error::Error>> {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/IM", "AlienFXSubAgent.exe"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        start_awcc_ownership_guard();
         thread::sleep(Duration::from_secs(2));
         let exe = env::current_exe()?;
         let bridge: PathBuf = exe
@@ -89,7 +161,11 @@ impl DirectBridge {
             .join("direct")
             .join("DarfonBridge.exe");
         let mut child = Command::new(&bridge)
-            .current_dir(bridge.parent().ok_or("Cannot locate direct bridge folder")?)
+            .current_dir(
+                bridge
+                    .parent()
+                    .ok_or("Cannot locate direct bridge folder")?,
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
