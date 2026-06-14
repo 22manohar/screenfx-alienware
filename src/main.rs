@@ -134,6 +134,7 @@ struct Config {
     cinema_x3: bool,
     cinema_x4: bool,
     cinema_x5: bool,
+    cinema_x6: bool,
 }
 const GRID_X: usize = 10;
 const GRID_Y: usize = 6;
@@ -377,6 +378,9 @@ struct CinematicState {
     theater_cursor: usize,
     room_memory: [[[f32; 3]; GRID_X]; GRID_Y],
     theater_phase: f32,
+    auditorium_wave: [[[f32; 3]; GRID_X]; GRID_Y],
+    auditorium_previous: [[[f32; 3]; GRID_X]; GRID_Y],
+    auditorium_envelopment: f32,
     trails: [SoundTrail; TRAILS],
     trail_cursor: usize,
 }
@@ -475,6 +479,9 @@ impl CinematicState {
             theater_cursor: 0,
             room_memory: [[[0.0; 3]; GRID_X]; GRID_Y],
             theater_phase: 0.0,
+            auditorium_wave: [[[0.0; 3]; GRID_X]; GRID_Y],
+            auditorium_previous: [[[0.0; 3]; GRID_X]; GRID_Y],
+            auditorium_envelopment: 0.0,
             trails: [SoundTrail {
                 x: 0.5,
                 y: 1.0,
@@ -496,6 +503,7 @@ impl CinematicState {
         cinema_x3: bool,
         cinema_x4: bool,
         cinema_x5: bool,
+        cinema_x6: bool,
     ) {
         self.show_frame = self.show_frame.saturating_add(1);
         let target_gain = (0.62 / audio[0].max(0.025)).clamp(1.0, 8.0);
@@ -1102,6 +1110,9 @@ impl CinematicState {
         }
         if cinema_x5 {
             self.cinema_x5_virtual_theater(grid, audio);
+        }
+        if cinema_x6 {
+            self.cinema_x6_auditorium_wavefield(grid, audio);
         }
     }
 
@@ -1774,6 +1785,164 @@ impl CinematicState {
             }
         }
     }
+
+    fn cinema_x6_auditorium_wavefield(&mut self, grid: &mut [[f32; 3]; CELLS], audio: [f32; 13]) {
+        let bass = ((audio[3] + audio[4] + audio[5]) / 3.0).powf(1.08);
+        let mid = ((audio[6] + audio[7]) * 0.5).powf(1.06);
+        let treble = ((audio[8] + audio[9] + audio[10]) / 3.0).powf(1.10);
+        let stereo_total = (audio[1] + audio[2]).max(0.001);
+        let stereo_x = (audio[2] / stereo_total).clamp(0.0, 1.0);
+        let center = audio[11].powf(1.08);
+        let side = audio[12].powf(1.05);
+        self.auditorium_envelopment = self.auditorium_envelopment * 0.91
+            + (side * 0.62 + self.ambience_mix * 0.24 + self.action_mix * 0.14) * 0.09;
+
+        // A damped 2D wave equation gives each sound a real arrival time.
+        // Missing neighbors reuse the boundary cell, creating a soft reflection
+        // instead of allowing energy to disappear at the keyboard's edges.
+        let current = self.auditorium_wave;
+        let previous = self.auditorium_previous;
+        let mut next = [[[0.0f32; 3]; GRID_X]; GRID_Y];
+        let damping = 0.912 + self.ambience_mix * 0.020;
+        let propagation = 0.185 + self.action_mix * 0.025;
+        for row in 0..GRID_Y {
+            for column in 0..GRID_X {
+                for channel in 0..3 {
+                    let center_value = current[row][column][channel];
+                    let north = if row > 0 {
+                        current[row - 1][column][channel]
+                    } else {
+                        center_value
+                    };
+                    let south = if row + 1 < GRID_Y {
+                        current[row + 1][column][channel]
+                    } else {
+                        center_value
+                    };
+                    let west = if column > 0 {
+                        current[row][column - 1][channel]
+                    } else {
+                        center_value
+                    };
+                    let east = if column + 1 < GRID_X {
+                        current[row][column + 1][channel]
+                    } else {
+                        center_value
+                    };
+                    let laplacian = north + south + west + east - center_value * 4.0;
+                    let velocity = center_value - previous[row][column][channel];
+                    next[row][column][channel] =
+                        ((center_value + velocity * damping + laplacian * propagation) * 0.985)
+                            .clamp(-0.72, 0.72);
+                }
+            }
+        }
+
+        let event_energy = if self.event_cooldown == 15 {
+            (self.event_energy * 0.72 + self.master_impact * 0.38).clamp(0.0, 0.92)
+        } else {
+            0.0
+        };
+        let event_y = match self.event_kind {
+            1 => 0.92,
+            3 => 0.08,
+            _ => self.tracked_y,
+        };
+        let event_signature = match self.event_kind {
+            1 => [1.0, 0.16, 0.025],
+            3 => [0.025, 0.48, 1.0],
+            _ => self.palette_accent,
+        };
+        let sources = [
+            (self.tracked_x, event_y, event_energy, 0.20, event_signature),
+            (
+                stereo_x,
+                0.98,
+                bass * (0.025 + self.music_mix * 0.024 + self.action_mix * 0.030),
+                0.24,
+                [1.0, 0.12, 0.018],
+            ),
+            (
+                0.5,
+                0.04,
+                center * (0.018 + self.dialogue_mix * 0.028),
+                0.18,
+                [0.28, 0.62, 1.0],
+            ),
+            (
+                stereo_x,
+                0.05,
+                treble * (0.018 + self.music_mix * 0.022),
+                0.16,
+                [0.025, 0.46, 1.0],
+            ),
+            (
+                (self.tracked_x * 0.62 + stereo_x * 0.38).clamp(0.0, 1.0),
+                0.34,
+                mid * (0.012 + self.music_mix * 0.018 + self.dialogue_mix * 0.010),
+                0.20,
+                self.palette_primary,
+            ),
+            (
+                0.01,
+                0.56,
+                side * (0.014 + self.auditorium_envelopment * 0.022),
+                0.18,
+                self.palette_accent,
+            ),
+            (
+                0.99,
+                0.56,
+                side * (0.014 + self.auditorium_envelopment * 0.022),
+                0.18,
+                self.palette_accent,
+            ),
+        ];
+        for (source_x, source_y, energy, radius, source_color) in sources {
+            if energy <= 0.001 {
+                continue;
+            }
+            for row in 0..GRID_Y {
+                let y = row as f32 / (GRID_Y - 1) as f32;
+                for column in 0..GRID_X {
+                    let x = column as f32 / (GRID_X - 1) as f32;
+                    let distance = ((x - source_x).powi(2) + (y - source_y).powi(2)).sqrt();
+                    let injection = (1.0 - distance / radius).clamp(0.0, 1.0) * energy;
+                    for channel in 0..3 {
+                        next[row][column][channel] = (next[row][column][channel]
+                            + source_color[channel] * injection)
+                            .clamp(-0.72, 0.72);
+                    }
+                }
+            }
+        }
+        self.auditorium_previous = current;
+        self.auditorium_wave = next;
+
+        let quiet = (1.0 - self.master_loudness * 2.4).clamp(0.0, 1.0);
+        let stage_contrast = (1.0 - quiet * 0.055 - self.anticipation * 0.035).clamp(0.86, 1.0);
+        for (cell, color) in grid.iter_mut().enumerate() {
+            let row = cell / GRID_X;
+            let column = cell % GRID_X;
+            let x = column as f32 / (GRID_X - 1) as f32;
+            let y = row as f32 / (GRID_Y - 1) as f32;
+            let wall = ((x - 0.5).abs() * 2.0).powf(1.7);
+            let seat = y.powf(2.0);
+            for channel in 0..3 {
+                let pressure = next[row][column][channel].abs();
+                let velocity = (next[row][column][channel] - current[row][column][channel]).abs();
+                let traveling_front = pressure * 0.20 + velocity * 1.32;
+                let wall_return =
+                    velocity * wall * self.auditorium_envelopment * self.palette_accent[channel];
+                let seat_kick = velocity * seat * bass * if channel == 0 { 0.68 } else { 0.055 };
+                color[channel] = (color[channel] * stage_contrast
+                    + traveling_front * (0.38 + self.action_mix * 0.25)
+                    + wall_return * 0.32
+                    + seat_kick)
+                    .clamp(0.0, 1.0);
+            }
+        }
+    }
 }
 
 fn usage() {
@@ -1793,6 +1962,7 @@ fn usage() {
            --cinema-x3        Enable tracked objects and choreographed reflections\n\
            --cinema-x4        Enable temporal buildup, climax, and release direction\n\
            --cinema-x5        Enable persistent multi-object virtual theater\n\
+           --cinema-x6        Enable time-of-flight auditorium wave field\n\
            --no-audio         Disable system-audio impact response\n\
            --preview          Capture and print colors without changing lighting\n\
            --help             Show this help"
@@ -1813,6 +1983,7 @@ fn parse_args() -> Result<Config, String> {
         cinema_x3: false,
         cinema_x4: false,
         cinema_x5: false,
+        cinema_x6: false,
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1868,6 +2039,14 @@ fn parse_args() -> Result<Config, String> {
                 config.cinema_x3 = true;
                 config.cinema_x4 = true;
                 config.cinema_x5 = true;
+            }
+            "--cinema-x6" => {
+                config.cinema_x = true;
+                config.cinema_x2 = true;
+                config.cinema_x3 = true;
+                config.cinema_x4 = true;
+                config.cinema_x5 = true;
+                config.cinema_x6 = true;
             }
             "--no-audio" => config.audio = false,
             "--help" | "-h" => {
@@ -2030,7 +2209,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Some(DirectBridge::connect()?)
     };
-    if config.cinema_x5 {
+    if config.cinema_x6 {
+        println!("Cinema X6 auditorium: time-of-flight pressure / wavefronts / boundary returns.");
+    } else if config.cinema_x5 {
         println!(
             "Cinema X5 virtual theater: multi-object field / wall reflections / spatial memory."
         );
@@ -2082,6 +2263,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     config.cinema_x3,
                     config.cinema_x4,
                     config.cinema_x5,
+                    config.cinema_x6,
                 );
                 let reactive_smoothing =
                     (config.smoothing - cinematic.impact * 0.22).clamp(0.08, 0.95);
