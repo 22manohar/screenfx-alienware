@@ -1,6 +1,6 @@
 [package]
 name = "screenfx"
-version = "0.1.1"
+version = "0.2.0-alpha.1"
 edition = "2024"
 description = "Low-latency screen and audio reactive lighting for Alienware keyboards"
 license = "MIT"

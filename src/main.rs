@@ -129,6 +129,7 @@ struct Config {
     smoothing: f32,
     preview: bool,
     audio: bool,
+    cinema_x: bool,
 }
 const GRID_X: usize = 10;
 const GRID_Y: usize = 6;
@@ -317,6 +318,14 @@ struct CinematicState {
     ambience_mix: f32,
     music_mix: f32,
     action_mix: f32,
+    spatial_pan: f32,
+    spatial_velocity: f32,
+    surround_orbit: f32,
+    surround_energy: f32,
+    height_energy: f32,
+    lfe_pressure: f32,
+    center_voice: f32,
+    spatial_burst: f32,
     trails: [SoundTrail; TRAILS],
     trail_cursor: usize,
 }
@@ -364,6 +373,14 @@ impl CinematicState {
             ambience_mix: 1.0,
             music_mix: 0.0,
             action_mix: 0.0,
+            spatial_pan: 0.0,
+            spatial_velocity: 0.0,
+            surround_orbit: 0.0,
+            surround_energy: 0.0,
+            height_energy: 0.0,
+            lfe_pressure: 0.0,
+            center_voice: 0.0,
+            spatial_burst: 0.0,
             trails: [SoundTrail {
                 x: 0.5,
                 y: 1.0,
@@ -376,7 +393,7 @@ impl CinematicState {
         }
     }
 
-    fn mix(&mut self, grid: &mut [[f32; 3]; CELLS], mut audio: [f32; 13]) {
+    fn mix(&mut self, grid: &mut [[f32; 3]; CELLS], mut audio: [f32; 13], cinema_x: bool) {
         self.show_frame = self.show_frame.saturating_add(1);
         let target_gain = (0.62 / audio[0].max(0.025)).clamp(1.0, 8.0);
         self.audio_gain = self.audio_gain * 0.96 + target_gain * 0.04;
@@ -960,6 +977,126 @@ impl CinematicState {
                 color[channel] = mastered.clamp(0.0, impact_ceiling);
             }
         }
+
+        if cinema_x {
+            self.cinema_x_spatial_master(grid, audio);
+        }
+    }
+
+    fn cinema_x_spatial_master(&mut self, grid: &mut [[f32; 3]; CELLS], audio: [f32; 13]) {
+        let bass = ((audio[3] + audio[4] + audio[5]) / 3.0).powf(1.05);
+        let treble = ((audio[8] + audio[9] + audio[10]) / 3.0).powf(1.08);
+        let stereo_total = (audio[1] + audio[2]).max(0.001);
+        let pan_target = ((audio[2] - audio[1]) / stereo_total).clamp(-1.0, 1.0);
+        let pan_delta = pan_target - self.spatial_pan;
+        self.spatial_velocity = self.spatial_velocity * 0.76 + pan_delta * 0.24;
+        self.spatial_pan = self.spatial_pan * 0.80 + pan_target * 0.20;
+        self.surround_energy = if audio[12] > self.surround_energy {
+            self.surround_energy * 0.45 + audio[12] * 0.55
+        } else {
+            self.surround_energy * 0.91 + audio[12] * 0.09
+        };
+        self.height_energy = (self.height_energy * 0.84).max(treble * (0.42 + audio[12] * 0.80));
+        self.lfe_pressure = if bass > self.lfe_pressure {
+            self.lfe_pressure * 0.38 + bass * 0.62
+        } else {
+            self.lfe_pressure * 0.87 + bass * 0.13
+        };
+        self.center_voice = self.center_voice * 0.88 + audio[11] * 0.12;
+        self.spatial_burst = (self.spatial_burst * 0.70)
+            .max(self.master_impact * (0.40 + self.surround_energy * 0.85));
+        self.surround_orbit = (self.surround_orbit
+            + 0.010
+            + self.surround_energy * 0.030
+            + self.spatial_velocity.abs() * 0.055)
+            % 1.0;
+
+        let pan_x = (self.spatial_pan * 0.46 + 0.5).clamp(0.04, 0.96);
+        let orbit_angle = self.surround_orbit * std::f32::consts::TAU;
+        let orbit_x = 0.5 + orbit_angle.cos() * 0.46;
+        let orbit_y = 0.58 + orbit_angle.sin() * 0.36;
+        let travel_position = if self.spatial_velocity >= 0.0 {
+            self.beat_phase
+        } else {
+            1.0 - self.beat_phase
+        };
+        let pressure_radius = (self.beat_phase * 0.92 + self.lfe_pressure * 0.08).min(1.0);
+        let dialogue_restraint = 1.0 - self.dialogue_mix * 0.16;
+
+        for (cell, color) in grid.iter_mut().enumerate() {
+            let x = (cell % GRID_X) as f32 / (GRID_X - 1) as f32;
+            let y = (cell / GRID_X) as f32 / (GRID_Y - 1) as f32;
+            let front_distance = ((x - pan_x).powi(2) + (y - 0.08).powi(2)).sqrt();
+            let front_source = (1.0 - front_distance * 2.7).clamp(0.0, 1.0)
+                * audio[0]
+                * (0.20 + self.action_mix * 0.42 + self.music_mix * 0.24);
+            let center_distance = ((x - 0.5).powi(2) + (y - 0.12).powi(2)).sqrt();
+            let center_channel = (1.0 - center_distance * 3.8).clamp(0.0, 1.0)
+                * self.center_voice
+                * (0.10 + self.dialogue_mix * 0.34);
+            let edge = ((x - 0.5).abs() * 2.0).powf(1.6);
+            let rear = y.powf(1.8);
+            let surround_bed = edge
+                * (0.32 + rear * 0.68)
+                * self.surround_energy
+                * (0.18 + self.ambience_mix * 0.42 + self.action_mix * 0.50);
+            let orbit_distance = ((x - orbit_x).powi(2) + (y - orbit_y).powi(2)).sqrt();
+            let orbit_source = (1.0 - orbit_distance * 4.2).clamp(0.0, 1.0)
+                * self.spatial_burst
+                * (0.28 + self.surround_energy * 0.72);
+            let canopy = (1.0 - y).powf(2.0) * (0.38 + edge * 0.62);
+            let height_layer = canopy
+                * self.height_energy
+                * (0.16 + self.ambience_mix * 0.30 + self.music_mix * 0.38);
+            let radial = ((x - 0.5).powi(2) + (y - 0.78).powi(2)).sqrt();
+            let pressure_wave = (1.0 - (radial - pressure_radius).abs() * 7.5).clamp(0.0, 1.0)
+                * self.lfe_pressure
+                * (0.30 + self.music_mix * 0.50 + self.action_mix * 0.66);
+            let seat_pressure = y.powf(2.5)
+                * self.lfe_pressure
+                * (0.14 + self.music_mix * 0.32 + self.action_mix * 0.44);
+            let travel_beam = (1.0 - (x - travel_position).abs() * 6.0).clamp(0.0, 1.0)
+                * self.spatial_velocity.abs().min(0.70)
+                * (0.25 + self.surround_energy * 0.75);
+            let scene_aperture = (1.0 - (x - 0.5).abs() * 2.0).clamp(0.0, 1.0)
+                * self.scene_flash
+                * (0.18 + self.action_mix * 0.48);
+
+            for channel in 0..3 {
+                let warm = if channel == 0 {
+                    1.0
+                } else if channel == 1 {
+                    0.26
+                } else {
+                    0.04
+                };
+                let cool = if channel == 2 {
+                    1.0
+                } else if channel == 1 {
+                    0.52
+                } else {
+                    0.10
+                };
+                let voice = if channel == 1 {
+                    0.34
+                } else if channel == 2 {
+                    0.22
+                } else {
+                    0.16
+                };
+                color[channel] = (color[channel] * dialogue_restraint
+                    + front_source * self.palette_primary[channel] * 0.56
+                    + center_channel * voice
+                    + surround_bed * self.palette_accent[channel] * 0.40
+                    + orbit_source * self.palette_accent[channel] * 0.78
+                    + height_layer * cool * 0.64
+                    + pressure_wave * warm * 0.74
+                    + seat_pressure * warm * 0.54
+                    + travel_beam * cool * 0.66
+                    + scene_aperture * cool * 0.42)
+                    .clamp(0.0, 1.0);
+            }
+        }
     }
 }
 
@@ -975,6 +1112,7 @@ fn usage() {
            --brightness N     Brightness from 0.0 to 2.0 (default: 0.95)\n\
            --saturation N     Saturation from 0.0 to 2.0 (default: 1.45)\n\
            --smoothing N      Previous-color weight, 0.0 to 0.95 (default: 0.42)\n\
+           --cinema-x         Enable experimental spatial cinema master\n\
            --no-audio         Disable system-audio impact response\n\
            --preview          Capture and print colors without changing lighting\n\
            --help             Show this help"
@@ -990,6 +1128,7 @@ fn parse_args() -> Result<Config, String> {
         smoothing: 0.42,
         preview: false,
         audio: true,
+        cinema_x: false,
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1023,6 +1162,7 @@ fn parse_args() -> Result<Config, String> {
                     .map_err(|_| "invalid smoothing")?
             }
             "--preview" => config.preview = true,
+            "--cinema-x" => config.cinema_x = true,
             "--no-audio" => config.audio = false,
             "--help" | "-h" => {
                 usage();
@@ -1183,6 +1323,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Some(DirectBridge::connect()?)
     };
+    if config.cinema_x {
+        println!("Cinema X spatial master: front / center / surround / height / LFE.");
+    }
     println!("Cinema fusion director: dialogue / ambience / music / action.");
     println!(
         "ScreenFX: capturing {width}x{height} at {} FPS; keyboard at {} FPS. Press Ctrl+C to stop.",
@@ -1214,7 +1357,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ]
                     })
                     .unwrap_or([0.0; 13]);
-                cinematic.mix(&mut grid, audio);
+                cinematic.mix(&mut grid, audio, config.cinema_x);
                 let reactive_smoothing =
                     (config.smoothing - cinematic.impact * 0.22).clamp(0.08, 0.95);
                 let colors = smooth(&mut previous, grid, reactive_smoothing);
